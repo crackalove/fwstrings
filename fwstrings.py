@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import math
+import mmap
 import os
 import re
 import struct
@@ -29,8 +30,20 @@ import sys
 import tempfile
 import zlib
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TypedDict
+from typing import (
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    TypedDict,
+    cast,
+)
 
 VERSION = "1.1.0"
 
@@ -195,6 +208,9 @@ ELF_MACHINES = {
     0x2A: "SuperH",
     0x32: "IA-64",
     0x3E: "x86-64",
+    0x53: "AVR",
+    0x5E: "Xtensa",
+    0x69: "MSP430",
     0xB7: "AArch64",
     0xF3: "RISC-V",
 }
@@ -423,9 +439,12 @@ def _detect_macho_thin(data: bytes) -> Optional[FormatInfo]:
 
 
 def _detect_macho_fat(data: bytes, magic: bytes) -> Optional[FormatInfo]:
-    endian = "big" if magic == b"\xca\xfe\xba\xbe" else "little"
-    fmt = ">" if endian == "big" else "<"
-    label = "Mach-O universal (fat) binary"
+    big_endian = magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+    endian = "big" if big_endian else "little"
+    fmt = ">" if big_endian else "<"
+    is_fat64 = magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+    entry_size = 32 if is_fat64 else 20
+    label = "Mach-O universal (fat64) binary" if is_fat64 else "Mach-O universal (fat) binary"
     if len(data) < 8:
         return FormatInfo(
             "macho-fat", label, endian=endian,
@@ -436,7 +455,7 @@ def _detect_macho_fat(data: bytes, magic: bytes) -> Optional[FormatInfo]:
         # Java class files share CAFEBABE: bytes 4..8 are minor/major version
         # (major >= 45), which lands far above MAX_FAT_ARCH.
         return None
-    table_end = 8 + nfat * 20
+    table_end = 8 + nfat * entry_size
     if table_end > len(data):
         return FormatInfo(
             "macho-fat", label, endian=endian,
@@ -447,8 +466,15 @@ def _detect_macho_fat(data: bytes, magic: bytes) -> Optional[FormatInfo]:
     cpus: List[str] = []
     issues: List[str] = []
     for index in range(nfat):
-        base = 8 + index * 20
-        cpu, _sub, offset, size, _align = struct.unpack_from(fmt + "IIIII", data, base)
+        base = 8 + index * entry_size
+        if is_fat64:
+            cpu, _sub, offset, size, _align, _reserved = struct.unpack_from(
+                fmt + "IIQQII", data, base
+            )
+        else:
+            cpu, _sub, offset, size, _align = struct.unpack_from(
+                fmt + "IIIII", data, base
+            )
         cpus.append("0x%x" % cpu)
         names.append(_macho_cpu_name(cpu))
         if offset + size > len(data):
@@ -472,7 +498,12 @@ def _detect_macho(data: bytes) -> Optional[FormatInfo]:
         return None
     if data[:4] in MACHO_MAGICS:
         return _detect_macho_thin(data)
-    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+    if data[:4] in (
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
+    ):
         return _detect_macho_fat(data, data[:4])
     return None
 
@@ -774,6 +805,14 @@ def _validate_tar(data: bytes, pos: int) -> Optional[SignatureMatch]:
     return SignatureMatch("ok", "header checksum ok")
 
 
+def _uimage_payload_crc_ok(
+    data: bytes, pos: int, payload: int, expected: int
+) -> bool:
+    with memoryview(data) as view:
+        actual = zlib.crc32(view[pos + 64:pos + 64 + payload]) & 0xFFFFFFFF
+    return actual == expected
+
+
 def _validate_uimage(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 4] != b"\x27\x05\x19\x56":
         return None
@@ -798,7 +837,7 @@ def _validate_uimage(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if 64 + payload > available:
         status = "truncated"
         issues.append("payload=%d exceeds available %d bytes" % (payload, available - 64))
-    elif payload and (zlib.crc32(data[pos + 64:pos + 64 + payload]) & 0xFFFFFFFF) != dcrc:
+    elif payload and not _uimage_payload_crc_ok(data, pos, payload, dcrc):
         status = "suspect"
         issues.append("data CRC mismatch")
     header = bytearray(data[pos:pos + 64])
@@ -979,7 +1018,7 @@ CORTEX_SP_MIN = 0x10000000
 CORTEX_SP_MAX = 0x3FFFFFF8
 CORTEX_HANDLER_RANGE = 0x00100000
 CORTEX_MIN_HANDLERS = 4
-THUMB_MIN_PATTERN_HITS = 3
+THUMB_MIN_PATTERN_HITS = 4
 
 THUMB_PUSH_PATTERNS = (
     b"\x00\xb5", b"\x10\xb5", b"\x30\xb5", b"\x70\xb5", b"\xf0\xb5", b"\x2d\xe9",
@@ -998,6 +1037,7 @@ class Candidate:
     weak_only: bool = True
     structural: bool = False
     windows: int = 0
+    widths: Set[int] = field(default_factory=set)
 
 
 class _CandidateBook:
@@ -1013,6 +1053,7 @@ class _CandidateBook:
         *,
         weak: bool = False,
         structural: bool = False,
+        bits: Optional[int] = None,
     ) -> None:
         if points <= 0:
             return
@@ -1026,6 +1067,8 @@ class _CandidateBook:
             cand.weak_only = False
         if structural:
             cand.structural = True
+        if bits is not None:
+            cand.widths.add(bits)
         if evidence not in cand.evidence:
             cand.evidence.append(evidence)
 
@@ -1041,6 +1084,7 @@ class _CandidateBook:
                     weak_only=source.weak_only,
                     structural=source.structural,
                     windows=1,
+                    widths=set(source.widths),
                 )
                 self._items[name] = target
                 continue
@@ -1049,6 +1093,7 @@ class _CandidateBook:
             target.weak_only = target.weak_only and source.weak_only
             target.structural = target.structural or source.structural
             target.types.update(source.types)
+            target.widths.update(source.widths)
             for evidence in source.evidence:
                 if evidence not in target.evidence:
                     target.evidence.append(evidence)
@@ -1074,7 +1119,7 @@ class _CandidateBook:
                 confidence = "low"
             out.append(
                 {
-                    "name": cand.name,
+                    "name": self._display_name(cand),
                     "score": score,
                     "confidence": confidence,
                     "evidence": cand.evidence[:6],
@@ -1082,6 +1127,16 @@ class _CandidateBook:
             )
         out.sort(key=lambda entry: (-entry["score"], entry["name"]))
         return out
+
+    @staticmethod
+    def _display_name(cand: Candidate) -> str:
+        if cand.name != "x86 / x86-64":
+            return cand.name
+        if cand.widths == {64}:
+            return "x86-64"
+        if cand.widths == {32}:
+            return "x86"
+        return cand.name
 
 
 @dataclass(frozen=True)
@@ -1329,27 +1384,24 @@ def _thumb_rules(window: bytes, book: _CandidateBook) -> None:
 
 def _x86_rules(window: bytes, book: _CandidateBook) -> None:
     found: List[Tuple[ByteRule, int]] = []
-    width_specific = False
     for rule in X86_RULES:
         hits = window.count(rule.pattern)
         if hits <= 0:
             continue
         found.append((rule, hits))
-        if rule.bits is not None:
-            width_specific = True
     if not found:
         return
-    name = "x86 / x86-64" if width_specific else "x86/x86-64 (width unknown)"
     for rule, hits in found:
         counted = min(hits, rule.max_hits)
         evidence = "%s (%d hit%s)" % (rule.label, hits, "" if hits == 1 else "s")
         book.add(
-            name,
+            "x86 / x86-64",
             rule.points * counted,
             rule.label,
             evidence,
             weak=rule.weak,
             structural=rule.structural,
+            bits=rule.bits,
         )
 
 
@@ -1628,17 +1680,21 @@ ENTROPY_LEVELS: Tuple[Tuple[float, str, str], ...] = (
 )
 HIGH_ENTROPY_NOMINAL = 7.5
 
-# Mean Shannon entropy of uniformly random bytes for small block sizes
-# (calibrated offline); above 256 bytes the closed-form bias approximation is
-# accurate enough for threshold scaling.
+# Exact expected Shannon entropy of uniformly random bytes for calibration
+# block sizes (computed from the binomial marginal of each byte category);
+# above 4096 bytes the closed-form bias approximation is accurate enough.
 _UNIFORM_ENTROPY_TABLE: Dict[int, float] = {
-    16: 3.942,
-    32: 4.881,
-    64: 5.766,
-    128: 6.551,
-    256: 7.175,
+    16: 3.942065,
+    32: 4.881787,
+    64: 5.765717,
+    128: 6.550083,
+    256: 7.174966,
+    512: 7.590438,
+    1024: 7.808757,
+    2048: 7.907966,
+    4096: 7.954589,
 }
-_UNIFORM_ENTROPY_KEYS: Tuple[int, ...] = (16, 32, 64, 128, 256)
+_UNIFORM_ENTROPY_KEYS: Tuple[int, ...] = tuple(sorted(_UNIFORM_ENTROPY_TABLE))
 
 
 def expected_uniform_entropy(block_size: int) -> float:
@@ -1647,17 +1703,15 @@ def expected_uniform_entropy(block_size: int) -> float:
         return 0.0
     if block_size <= 16:
         return _UNIFORM_ENTROPY_TABLE[16] * block_size / 16.0
-    if block_size <= 256:
-        keys = _UNIFORM_ENTROPY_KEYS
-        for index in range(len(keys) - 1):
-            low, high = keys[index], keys[index + 1]
-            if block_size <= high:
-                frac = (block_size - low) / float(high - low)
-                return (
-                    _UNIFORM_ENTROPY_TABLE[low]
-                    + frac * (_UNIFORM_ENTROPY_TABLE[high] - _UNIFORM_ENTROPY_TABLE[low])
-                )
-        return _UNIFORM_ENTROPY_TABLE[256]
+    keys = _UNIFORM_ENTROPY_KEYS
+    for index in range(len(keys) - 1):
+        low, high = keys[index], keys[index + 1]
+        if block_size <= high:
+            frac = (block_size - low) / float(high - low)
+            return (
+                _UNIFORM_ENTROPY_TABLE[low]
+                + frac * (_UNIFORM_ENTROPY_TABLE[high] - _UNIFORM_ENTROPY_TABLE[low])
+            )
     return 8.0 - 255.0 / (2.0 * block_size * math.log(2.0))
 
 
@@ -2340,6 +2394,26 @@ def _write_outputs(args: argparse.Namespace, report: Report) -> Optional[str]:
                 pass
 
 
+@contextmanager
+def _open_input(path: str) -> Iterator[bytes]:
+    """Read-only mmap for non-empty files, with bytes fallback for odd cases."""
+    with open(path, "rb") as handle:
+        if os.fstat(handle.fileno()).st_size == 0:
+            yield b""
+            return
+        try:
+            mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        except (OSError, ValueError):
+            yield handle.read()
+            return
+        try:
+            # mmap supports the read-only bytes protocol used by detectors,
+            # validators, regex search and hashing without copying the file.
+            yield cast(bytes, mapped)
+        finally:
+            mapped.close()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _configure_stdio()
     args = parse_args(sys.argv[1:] if argv is None else argv)
@@ -2353,9 +2427,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as exc:
         return _fail(str(exc))
     try:
-        with open(str(args.file), "rb") as handle:
-            data = handle.read()
-    except OSError as exc:
+        with _open_input(str(args.file)) as data:
+            report = build_report(str(args.file), data, args, encodings)
+    except (OSError, ValueError) as exc:
         return _fail(str(exc))
     color = (
         not bool(args.no_color)
@@ -2363,10 +2437,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and "NO_COLOR" not in os.environ
         and enable_ansi()
     )
-    try:
-        report = build_report(str(args.file), data, args, encodings)
-    except ValueError as exc:
-        return _fail(str(exc))
     error = _write_outputs(args, report)
     if error is not None:
         return _fail(error)

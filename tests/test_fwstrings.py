@@ -17,6 +17,7 @@ import unittest
 import zipfile
 import zlib
 from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 try:
@@ -107,6 +108,18 @@ def make_fat(cpus, *, endian=">"):
     offset = 8 + 20 * len(cpus)
     for cpu in cpus:
         header += struct.pack(endian + "IIIII", cpu, 0, offset, 16, 2)
+        body += b"\x00" * 16
+        offset += 16
+    return bytes(header) + bytes(body)
+
+
+def make_fat64(cpus, *, endian=">"):
+    magic = struct.pack(endian + "I", 0xCAFEBABF)
+    header = bytearray(magic + struct.pack(endian + "I", len(cpus)))
+    body = bytearray()
+    offset = 8 + 32 * len(cpus)
+    for cpu in cpus:
+        header += struct.pack(endian + "IIQQII", cpu, 0, offset, 16, 2, 0)
         body += b"\x00" * 16
         offset += 16
     return bytes(header) + bytes(body)
@@ -239,6 +252,19 @@ class FormatTests(unittest.TestCase):
         arch = fwstrings.detect_arch(make_elf(0xB7), fmt)
         self.assertEqual(arch["best"]["name"], "AArch64")
         self.assertIn("format header", arch["best"]["confidence"])
+
+    def test_embedded_elf_machines(self):
+        for machine, arch in ((0x53, "AVR"), (0x5E, "Xtensa"), (0x69, "MSP430")):
+            with self.subTest(machine=hex(machine)):
+                data = make_elf(machine)
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, "elf")
+                self.assertEqual(fmt.status, "ok")
+                self.assertEqual(fmt.arch, arch)
+                self.assertEqual(
+                    fwstrings.detect_arch(data, fmt)["best"]["confidence"],
+                    "high (format header)",
+                )
 
     def test_big_endian_elf32_and_elf64(self):
         fmt32 = fwstrings.detect_format(make_elf(0x08, bits=32, endian="big"))
@@ -491,6 +517,23 @@ class MachOTests(unittest.TestCase):
                 fmt = fwstrings.detect_format(data)
                 self.assertEqual(fmt.kind, "raw")
 
+    def test_fat64_macho_lists_arches(self):
+        for endian, label in ((">", "big"), ("<", "little")):
+            with self.subTest(endian=label):
+                data = make_fat64([0x0100000C, 0x01000007], endian=endian)
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, "macho-fat")
+                self.assertEqual(fmt.status, "ok")
+                self.assertEqual(fmt.endian, "big" if endian == ">" else "little")
+                self.assertEqual(fmt.arch, "ARM64, x86-64")
+                self.assertIn("fat64", fmt.label)
+                self.assertIn("nfat_arch=2", fmt.detail)
+
+        truncated = make_fat64([0x0100000C])[:20]
+        fmt = fwstrings.detect_format(truncated)
+        self.assertEqual(fmt.kind, "macho-fat")
+        self.assertEqual(fmt.status, "truncated")
+
     def test_fat_macho_truncated_table(self):
         data = struct.pack(">II", 0xCAFEBABE, 2) + b"\x00" * 4
         fmt = fwstrings.detect_format(data)
@@ -589,20 +632,29 @@ class ArchHeuristicTests(unittest.TestCase):
         data = b"\x55\x48\x89\xe5\x48\x83\xec\x20\xcc\xcc\xcc"
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNotNone(arch["best"])
-        self.assertEqual(arch["best"]["name"], "x86 / x86-64")
+        self.assertEqual(arch["best"]["name"], "x86-64")
 
-    def test_x86_width_neutral_rules_use_unknown_width_name(self):
+    def test_x86_32bit_prologue_uses_x86_name(self):
+        data = b"\x55\x8b\xec\x83\xec\x20"
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        names = [item["name"] for item in arch["candidates"]]
+        self.assertIn("x86", names)
+        self.assertNotIn("x86-64", names)
+
+    def test_x86_width_neutral_rules_use_family_name(self):
         data = b"\x0f\x1f\x84\x00" + b"\x00" * 32
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         names = [item["name"] for item in arch["candidates"]]
-        self.assertIn("x86/x86-64 (width unknown)", names)
-        self.assertNotIn("x86 / x86-64", names)
+        self.assertIn("x86 / x86-64", names)
+        self.assertNotIn("x86-64", names)
 
     def test_weak_only_x86_padding_is_capped(self):
         data = b"\xcc" * 128
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNone(arch["best"])
-        candidates = [item for item in arch["candidates"] if item["name"] == "x86/x86-64 (width unknown)"]
+        candidates = [
+            item for item in arch["candidates"] if item["name"] == "x86 / x86-64"
+        ]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["score"], 2)
         self.assertEqual(candidates[0]["confidence"], "low")
@@ -630,7 +682,7 @@ class ArchHeuristicTests(unittest.TestCase):
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNone(arch["best"])
         candidate = next(
-            item for item in arch["candidates"] if item["name"] == "x86 / x86-64"
+            item for item in arch["candidates"] if item["name"] == "x86"
         )
         self.assertEqual(candidate["score"], 2)
 
@@ -647,7 +699,7 @@ class ArchHeuristicTests(unittest.TestCase):
             data[offset:offset + 16 * len(prologue)] = prologue * 16
         arch = fwstrings.detect_arch(bytes(data), fwstrings.detect_format(bytes(data)))
         self.assertIsNotNone(arch["best"])
-        self.assertEqual(arch["best"]["name"], "x86 / x86-64")
+        self.assertEqual(arch["best"]["name"], "x86-64")
 
     def test_riscv_prologue(self):
         data = struct.pack("<III", 0xFF010113, 0x00112023, 0x00008067)
@@ -866,14 +918,25 @@ class EntropyTests(unittest.TestCase):
         self.assertEqual(repr(value), "0.0")
 
     def test_entropy_threshold_scales_with_block_size(self):
-        expected_4096 = 8.0 - 255.0 / (2.0 * 4096 * math.log(2.0))
         self.assertAlmostEqual(
-            fwstrings.expected_uniform_entropy(4096), expected_4096, places=6
+            fwstrings.expected_uniform_entropy(4096), 7.954589, places=6
         )
-        self.assertEqual(fwstrings.expected_uniform_entropy(16), 3.942)
-        self.assertEqual(fwstrings.expected_uniform_entropy(64), 5.766)
+        self.assertAlmostEqual(
+            fwstrings.expected_uniform_entropy(16), 3.942065, places=6
+        )
+        self.assertAlmostEqual(
+            fwstrings.expected_uniform_entropy(64), 5.765717, places=6
+        )
+        self.assertAlmostEqual(
+            fwstrings.expected_uniform_entropy(512), 7.590438, places=6
+        )
+        self.assertAlmostEqual(
+            fwstrings.expected_uniform_entropy(1024), 7.808757, places=6
+        )
         threshold_64 = fwstrings.entropy_high_threshold(64)
-        self.assertAlmostEqual(threshold_64, 7.5 * 5.766 / 8.0, places=6)
+        self.assertAlmostEqual(
+            threshold_64, 7.5 * 5.765717 / 8.0, places=6
+        )
         self.assertEqual(fwstrings.entropy_class(threshold_64, 64), "high")
         self.assertNotEqual(
             fwstrings.entropy_class(threshold_64 - 0.001, 64), "high"
@@ -881,6 +944,25 @@ class EntropyTests(unittest.TestCase):
         threshold_4096 = fwstrings.entropy_high_threshold(4096)
         self.assertLess(threshold_4096, 7.5)
         self.assertEqual(fwstrings.entropy_class(threshold_4096, 4096), "high")
+
+    def test_entropy_calibration_has_no_jump_at_257_bytes(self):
+        low = fwstrings.expected_uniform_entropy(256)
+        high = fwstrings.expected_uniform_entropy(257)
+        self.assertGreater(high, low)
+        self.assertLess(high - low, 0.005)
+        previous = 0.0
+        for block_size in (*range(16, 1025), 2048, 4096, 8192):
+            value = fwstrings.expected_uniform_entropy(block_size)
+            self.assertGreaterEqual(value, previous)
+            self.assertLessEqual(value, 8.0)
+            previous = value
+        self.assertLess(
+            abs(
+                fwstrings.expected_uniform_entropy(8192)
+                - (8.0 - 255.0 / (2.0 * 8192 * math.log(2.0)))
+            ),
+            0.001,
+        )
 
     def test_random_data_is_high_entropy_across_block_sizes(self):
         rng = random.Random(20261219)
@@ -1506,6 +1588,71 @@ class CliTests(unittest.TestCase):
                 if re.match(r"^  0x[0-9a-f]{8}  [@#+. ]+$", line)
             ]
             self.assertLessEqual(len(map_lines), 3)
+
+    def test_main_in_process_maps_and_closes_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00" * 200)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = fwstrings.main(
+                    [str(sample), "--json", "-", "--quiet", "--block-size", "64"]
+                )
+            self.assertEqual(rc, 0, stderr.getvalue())
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["size"], len(b"hello firmware\x00" * 200))
+            self.assertEqual(report["format"]["kind"], "raw")
+            # The mmap must be closed before main returns; otherwise Windows
+            # refuses to delete the input file.
+            sample.unlink()
+
+    def test_main_in_process_empty_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "empty.bin"
+            sample.write_bytes(b"")
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = fwstrings.main([str(sample), "--json", "-", "--quiet"])
+            self.assertEqual(rc, 0, stderr.getvalue())
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["size"], 0)
+            self.assertEqual(report["entropy"]["blocks"], [])
+            sample.unlink()
+
+    def test_main_in_process_errors_are_clean(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample.bin"
+            original = b"hello firmware\x00"
+            sample.write_bytes(original)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = fwstrings.main(
+                    [str(sample), "--json", str(sample), "--quiet"]
+                )
+            self.assertEqual(rc, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("must not overwrite the input file", stderr.getvalue())
+            self.assertEqual(sample.read_bytes(), original)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = fwstrings.main([str(sample), "--encodings", "ebcdic", "--quiet"])
+            self.assertEqual(rc, 2)
+            self.assertIn("unknown encoding", stderr.getvalue())
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = fwstrings.main(
+                    [str(sample), "--json", str(Path(temp) / "missing" / "x.json"), "--quiet"]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", stderr.getvalue())
+            sample.unlink()
 
     def test_unicode_path_survives_ascii_stdio_setting(self):
         with tempfile.TemporaryDirectory() as temp:
