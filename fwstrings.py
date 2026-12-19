@@ -60,6 +60,8 @@ MAX_MAP_ROWS = 200
 DEFAULT_CARVE_LIMIT = 8
 MAX_FAT_ARCH = 30
 TAR_MAGIC_OFFSET = 257
+# RFC 1952 OS ids plus 19 used by newer zlib builds on macOS.
+GZIP_OS_CODES = frozenset(range(14)) | {19, 255}
 ARCH_WINDOWS = 16
 UTF16_RUN_LIMIT = 1024
 UTF16_REALIGN_MIN_PREFIX = 2
@@ -548,10 +550,10 @@ def _validate_gzip(data: bytes, pos: int) -> Optional[SignatureMatch]:
         return None
     if pos + 10 > len(data):
         return SignatureMatch("truncated", "gzip fixed header truncated")
-    # XFL is 0, 2 or 4; OS is a known OS id (0..13) or 255 (unknown).
+    # XFL is 0, 2 or 4; OS is a known gzip/zlib OS id.
     if data[pos + 8] not in (0, 2, 4):
         return None
-    if data[pos + 9] > 13 and data[pos + 9] != 255:
+    if data[pos + 9] not in GZIP_OS_CODES:
         return None
     end, problem = _gzip_optional_end(data, pos + 10, flags)
     if problem is not None:

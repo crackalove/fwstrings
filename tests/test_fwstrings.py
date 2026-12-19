@@ -1400,6 +1400,10 @@ class CarveTests(unittest.TestCase):
         fmt = fwstrings.detect_format(truncated_fextra)
         self.assertEqual(fmt.kind, "gzip")
         self.assertEqual(fmt.status, "truncated")
+        macos_zlib = b"\x1f\x8b\x08\x00" + b"\x00" * 4 + b"\x00\x13\x03\x00"
+        fmt = fwstrings.detect_format(macos_zlib)
+        self.assertEqual(fmt.kind, "gzip")
+        self.assertEqual(fmt.status, "ok")
         compressed = gzip.compress(b"hello optional fields " * 20, mtime=0)
         header = bytearray(compressed[:10])
         header[3] = 0x1C  # FEXTRA | FNAME | FCOMMENT
@@ -1740,7 +1744,8 @@ class CliTests(unittest.TestCase):
             self.assertIn("0x00000000  ascii   hello firmware", txt)
             report = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(report["version"], "1.1.0")
-            self.assertEqual(report["file"], str(sample.resolve()))
+            self.assertEqual(report["file"], os.path.abspath(str(sample)))
+            self.assertEqual(Path(report["file"]).resolve(), sample.resolve())
             self.assertEqual(report["format"]["status"], "ok")
             self.assertIs(report["truncated"], False)
             self.assertEqual(report["strings"]["ascii"][0]["text"], "hello firmware")
