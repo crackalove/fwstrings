@@ -53,7 +53,7 @@ The sample image is generated deterministically by `python examples/make_sample.
 ```text
 $ python fwstrings.py sample_fw.bin --block-size 1024 --unique --strings-limit 8
 
-fwstrings 1.2.0
+fwstrings 1.2.1
 ==========================================================
 
 File      : sample_fw.bin
@@ -109,7 +109,7 @@ fwstrings [options] file
 | `--quiet` | off | Suppress the console report |
 | `--version` | — | Print version |
 
-`--json` and `--txt` cannot point at the same file (including via hardlink or symlink), neither output may point at the input file, and they cannot both use `-`. On any collision the command exits with code 2 before writing anything. File outputs are staged next to their targets and moved into place only after both were written successfully, so a failed second write leaves existing files untouched and no temporary files behind.
+`--json` and `--txt` cannot point at the same file (including via hardlink or symlink), neither output may point at the input file, and they cannot both use `-`. On any collision the command exits with code 2 before writing anything. Regular-file outputs (including symlink targets, which are resolved so the symlink itself is preserved) are staged next to the target, permissions are preserved from an existing target or taken from the process umask for a new one, and both are moved into place only after both were written successfully. Devices, FIFOs and other non-regular targets are written directly without being replaced. Input files are memory-mapped only when they are regular non-empty files; pipes, `/dev/stdin` and `/proc` streams are read directly.
 
 Useful combinations:
 
@@ -134,7 +134,7 @@ Real output for `python fwstrings.py sample_fw.bin --block-size 16384 --max-stri
 ```json
 {
   "tool": "fwstrings",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "file": "/abs/path/sample_fw.bin",
   "size": 16384,
   "sha256": "18d1607c973baf8115de7ad0c59f0a9bf1c247dc24423d43e6dc6826c6b23844",
@@ -253,7 +253,7 @@ Each matching rule type adds points, the result is reported as `high` / `medium`
 python -m unittest discover -s tests -v
 ```
 
-122 unit tests cover format detection and header validation (ELF including AVR/Xtensa/MSP430, PE, Mach-O thin/fat/fat64, uImage CRC including zero-length payload, DTB, tar), architecture heuristics (RISC-V real stack-store encoding, Cortex-M vs multi-window Thumb noise) and random-data false-positive regressions, string extraction (UTF-16 any-offset/realignment/min_len, long-run stitching and bounded regex memory, limits, dedup), exact entropy calibration including 1–16 byte blocks/small-file partial statistics/map for partial-only files/block cap/map downsampling, signature carving validators (including real gzip/xz/sqlite/zip/tar containers, gzip optional fields, empty bzip2, PDF versions, strengthened JPEG, truncated headers and forged text magics), JSON round-trip and CLI argument handling (including output/input collisions, hardlinks, map rows, staged output writes, surrogate path encoding and in-process `main`/mmap lifecycle).
+129 unit tests cover format detection and header validation (ELF including AVR/Xtensa/MSP430, PE, Mach-O thin/fat/fat64, uImage CRC including zero-length payload, DTB, tar), architecture heuristics (RISC-V real stack-store encoding, Cortex-M vs multi-window Thumb noise) and random-data false-positive regressions, string extraction (UTF-16 any-offset/realignment/min_len, long-run stitching and bounded regex memory, limits, dedup), exact entropy calibration including 1–16 byte blocks/small-file partial statistics/map for partial-only files/one-byte files/block cap/map downsampling, signature carving validators (including real gzip/xz/sqlite/zip/tar containers, gzip optional fields, empty bzip2, PDF versions, strengthened JPEG, truncated headers and forged text magics), JSON round-trip and CLI argument handling (including output/input collisions, hardlinks, map rows, staged output writes, symlink/device/FIFO targets, permission preservation, pipe input, surrogate path encoding and in-process `main`/mmap lifecycle).
 
 Static checks used by CI:
 
@@ -335,7 +335,7 @@ python fwstrings.py firmware.bin --encodings ascii,utf16le,utf16be --min-len 6 -
 python fwstrings.py firmware.bin --encodings utf16le --utf16-any-offset
 ```
 
-Основные опции (`--min-len`, `--encodings`, `--unique`, `--utf16-any-offset`, `--max-strings`, `--strings-limit`, `--block-size`, `--map-width`, `--map-rows`, `--json`, `--txt`, `--no-color`, `--quiet`, `--version`) и формат JSON описаны в таблице и примере выше. `--json` и `--txt` не могут указывать на один и тот же файл (в том числе через hardlink или symlink), ни один из них не может указывать на входной файл, и оба не могут использовать `-`. При любом совпадении команда завершается с кодом 2 до записи файлов. Файлы вывода сначала пишутся во временные файлы рядом с целевыми и переносятся на место только после успешной записи обоих, поэтому ошибка записи второго файла не оставляет первый изменённым и не оставляет временных файлов.
+Основные опции (`--min-len`, `--encodings`, `--unique`, `--utf16-any-offset`, `--max-strings`, `--strings-limit`, `--block-size`, `--map-width`, `--map-rows`, `--json`, `--txt`, `--no-color`, `--quiet`, `--version`) и формат JSON описаны в таблице и примере выше. `--json` и `--txt` не могут указывать на один и тот же файл (в том числе через hardlink или symlink), ни один из них не может указывать на входной файл, и оба не могут использовать `-`. При любом совпадении команда завершается с кодом 2 до записи файлов. Обычные файлы (включая цели symlink — сам symlink разворачивается и сохраняется) пишутся во временные файлы рядом с целью; права сохраняются от существующей цели или берутся из umask процесса для нового файла, а перенос на место выполняется только после успешной записи обоих. Устройства, FIFO и другие не-обычные цели пишутся напрямую без замены. Входные файлы отображаются в память только если это обычный непустой файл; пайпы, `/dev/stdin` и потоки `/proc` читаются напрямую.
 
 ### Тесты
 
@@ -343,7 +343,7 @@ python fwstrings.py firmware.bin --encodings utf16le --utf16-any-offset
 python -m unittest discover -s tests -v
 ```
 
-122 юнит-теста покрывают определение форматов и проверку заголовков (ELF включая AVR/Xtensa/MSP430, PE, Mach-O thin/fat/fat64, uImage CRC включая пустой payload, DTB, tar), эвристики архитектур (реальная кодировка RISC-V stack store, Cortex-M против multi-window Thumb-шума) и регрессии ложных срабатываний на случайных данных, извлечение строк (UTF-16 any-offset/реалиньмент/min_len, склейка длинных серий и ограниченная память regex, лимиты, дедупликация), точную калибровку энтропии включая блоки 1–16 байт/статистику маленьких файлов/карту для partial-only файлов/лимит блоков/прореживание карты, валидаторы карвинга (включая настоящие gzip/xz/sqlite/zip/tar, optional-поля gzip, пустой bzip2, версии PDF, усиленный JPEG, усечённые заголовки и текстовые подделки магий), JSON и обработку аргументов CLI (включая совпадение выходных путей с входным файлом, hardlink, `--map-rows`, предварительную запись выходов, surrogate-пути и lifecycle `main`/mmap в процессе).
+129 юнит-тестов покрывают определение форматов и проверку заголовков (ELF включая AVR/Xtensa/MSP430, PE, Mach-O thin/fat/fat64, uImage CRC включая пустой payload, DTB, tar), эвристики архитектур (реальная кодировка RISC-V stack store, Cortex-M против multi-window Thumb-шума) и регрессии ложных срабатываний на случайных данных, извлечение строк (UTF-16 any-offset/реалиньмент/min_len, склейка длинных серий и ограниченная память regex, лимиты, дедупликация), точную калибровку энтропии включая блоки 1–16 байт/статистику маленьких файлов/карту для partial-only файлов/однобайтовые файлы/лимит блоков/прореживание карты, валидаторы карвинга (включая настоящие gzip/xz/sqlite/zip/tar, optional-поля gzip, пустой bzip2, версии PDF, усиленный JPEG, усечённые заголовки и текстовые подделки магий), JSON и обработку аргументов CLI (включая совпадение выходных путей с входным файлом, hardlink, `--map-rows`, предварительную запись выходов, symlink/device/FIFO-цели, сохранение прав, ввод из пайпа, surrogate-пути и lifecycle `main`/mmap в процессе).
 
 ### Ограничения
 

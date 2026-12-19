@@ -1,5 +1,6 @@
 import bz2
 import gzip
+import hashlib
 import io
 import json
 import lzma
@@ -7,11 +8,13 @@ import math
 import os
 import random
 import re
+import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tracemalloc
 import unittest
 import zipfile
@@ -1148,6 +1151,18 @@ class EntropyTests(unittest.TestCase):
                 summary = fwstrings.entropy_summary(blocks, 4096, 4096)
                 self.assertEqual(summary["high_pct"], 100.0)
 
+    def test_one_byte_file_is_not_high_entropy(self):
+        for value in (b"\x00", b"A", b"\xff"):
+            with self.subTest(value=value):
+                blocks = fwstrings.entropy_blocks(value, 4096)
+                self.assertEqual(blocks[0]["class"], "sparse")
+                summary = fwstrings.entropy_summary(blocks, 4096, 4096)
+                self.assertEqual(summary["high_pct"], 0.0)
+                self.assertEqual(summary["mean"], 0.0)
+                self.assertEqual(
+                    fwstrings.entropy_char(blocks[0]["entropy"], 1), " "
+                )
+
     def test_empty_file_has_no_partial_statistics(self):
         summary = fwstrings.entropy_summary([], 4096, 4096)
         self.assertFalse(summary["partial_included"])
@@ -1552,7 +1567,7 @@ class ReportTests(unittest.TestCase):
         encoded = json.dumps(report)
         decoded = json.loads(encoded)
         self.assertEqual(decoded["tool"], "fwstrings")
-        self.assertEqual(decoded["version"], "1.2.0")
+        self.assertEqual(decoded["version"], "1.2.1")
         self.assertEqual(decoded["format"]["kind"], "raw")
         self.assertEqual(decoded["format"]["status"], "ok")
         self.assertEqual(decoded["arch"]["best"]["name"], "ARM Cortex-M")
@@ -1606,7 +1621,7 @@ class CliTests(unittest.TestCase):
     def test_version_flag(self):
         result = run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "fwstrings 1.2.0")
+        self.assertEqual(result.stdout.strip(), "fwstrings 1.2.1")
 
     def test_huge_min_len_exits_2_without_traceback(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1743,7 +1758,7 @@ class CliTests(unittest.TestCase):
             txt = txt_path.read_text(encoding="utf-8")
             self.assertIn("0x00000000  ascii   hello firmware", txt)
             report = json.loads(json_path.read_text(encoding="utf-8"))
-            self.assertEqual(report["version"], "1.2.0")
+            self.assertEqual(report["version"], "1.2.1")
             self.assertEqual(report["file"], os.path.abspath(str(sample)))
             self.assertEqual(Path(report["file"]).resolve(), sample.resolve())
             self.assertEqual(report["format"]["status"], "ok")
@@ -1870,6 +1885,139 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("error:", stderr.getvalue())
             sample.unlink()
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.path.exists("/dev/stdin"),
+        "POSIX /dev/stdin required",
+    )
+    def test_pipe_input_via_dev_stdin_is_not_empty(self):
+        payload = b"hello firmware from a pipe\x00" * 4
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "/dev/stdin", "--json", "-", "--quiet"],
+            input=payload,
+            capture_output=True,
+            cwd=str(ROOT),
+        )
+        self.assertEqual(
+            result.returncode, 0, result.stderr.decode("utf-8", "replace")
+        )
+        report = json.loads(result.stdout.decode("utf-8"))
+        self.assertEqual(report["size"], len(payload))
+        self.assertEqual(
+            report["sha256"], hashlib.sha256(payload).hexdigest()
+        )
+        self.assertTrue(
+            any(
+                "hello firmware from a pipe" in hit["text"]
+                for hit in report["strings"]["ascii"]
+            )
+        )
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.path.exists("/dev/null"),
+        "POSIX /dev/null required",
+    )
+    def test_output_to_dev_null_does_not_replace_device(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00")
+            for option in ("--json", "--txt"):
+                with self.subTest(option=option):
+                    result = run_cli(sample, option, "/dev/null", "--quiet")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(stat.S_ISCHR(os.stat("/dev/null").st_mode))
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.path.exists("/dev/stdout"),
+        "POSIX /dev/stdout required",
+    )
+    def test_output_to_dev_stdout_keeps_stdout_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample.bin"
+            payload = b"hello firmware stdout\x00"
+            sample.write_bytes(payload)
+            before = os.stat("/dev/stdout").st_mode
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    str(sample),
+                    "--json",
+                    "/dev/stdout",
+                    "--quiet",
+                ],
+                capture_output=True,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(
+                result.returncode, 0, result.stderr.decode("utf-8", "replace")
+            )
+            report = json.loads(result.stdout.decode("utf-8"))
+            self.assertEqual(report["size"], len(payload))
+            after = os.stat("/dev/stdout").st_mode
+            self.assertEqual(stat.S_IFMT(before), stat.S_IFMT(after))
+            if not stat.S_ISREG(before):
+                self.assertFalse(stat.S_ISREG(after))
+
+    def test_output_symlink_target_is_preserved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            sample = folder / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00")
+            target = folder / "target.json"
+            link = folder / "link.json"
+            target.write_text("old", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(target, 0o640)
+            try:
+                os.symlink(target.name, link)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest("symlinks unavailable: %s" % exc)
+            result = run_cli(sample, "--json", str(link), "--quiet")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(os.path.islink(link))
+            report = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(report["size"], len(b"hello firmware\x00"))
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o640)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions required")
+    def test_output_preserves_existing_file_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            sample = folder / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00")
+            target = folder / "out.txt"
+            target.write_text("old", encoding="utf-8")
+            os.chmod(target, 0o644)
+            result = run_cli(sample, "--txt", str(target), "--quiet")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o644)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO required")
+    def test_output_to_fifo_writes_through(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            sample = folder / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00")
+            fifo = folder / "out.fifo"
+            os.mkfifo(fifo)
+            received = []
+
+            def read_fifo():
+                with open(fifo, "r", encoding="utf-8") as handle:
+                    received.append(handle.read())
+
+            reader = threading.Thread(target=read_fifo, daemon=True)
+            reader.start()
+            try:
+                result = run_cli(sample, "--txt", str(fifo), "--quiet")
+            finally:
+                reader.join(timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))
+            self.assertTrue(received)
+            self.assertIn("hello firmware", received[0])
 
     def test_outputs_with_surrogate_file_name_are_safe(self):
         with tempfile.TemporaryDirectory() as temp:

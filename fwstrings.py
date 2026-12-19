@@ -25,6 +25,8 @@ import math
 import mmap
 import os
 import re
+import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -45,7 +47,7 @@ from typing import (
     cast,
 )
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 DEFAULT_MIN_LEN = 4
 MAX_MIN_LEN = 65536
@@ -1811,6 +1813,8 @@ def _entropy_scale(block_size: int) -> float:
 
 def entropy_class(value: float, block_size: int = DEFAULT_BLOCK_SIZE) -> str:
     scale = _entropy_scale(block_size)
+    if scale <= 0.0:
+        return "sparse"
     for nominal, name, _char in ENTROPY_LEVELS:
         if value >= nominal * scale:
             return name
@@ -1819,6 +1823,8 @@ def entropy_class(value: float, block_size: int = DEFAULT_BLOCK_SIZE) -> str:
 
 def entropy_char(value: float, block_size: int = DEFAULT_BLOCK_SIZE) -> str:
     scale = _entropy_scale(block_size)
+    if scale <= 0.0:
+        return " "
     for nominal, _name, char in ENTROPY_LEVELS:
         if value >= nominal * scale:
             return char
@@ -1883,7 +1889,8 @@ def entropy_summary(
         high_count = sum(
             1
             for block in stats_blocks
-            if block["entropy"] >= entropy_high_threshold(block["size"])
+            if entropy_high_threshold(block["size"]) > 0.0
+            and block["entropy"] >= entropy_high_threshold(block["size"])
         )
         mean = round(sum(values) / len(values), 4)
         max_offset = max_block["offset"]
@@ -2417,9 +2424,33 @@ def _validate_output_paths(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
-def _write_temp_file(path: str, content: str) -> Tuple[Optional[str], Optional[str]]:
-    if os.path.isdir(path):
-        return None, "output path is a directory: %s" % path
+def _resolve_output_target(
+    path: str,
+) -> Tuple[Optional[str], Optional[os.stat_result], Optional[str]]:
+    """Return (resolved_path, existing_stat, error); None path means direct write."""
+    try:
+        existing = os.stat(path)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        return None, None, str(exc)
+    if existing is not None:
+        if stat.S_ISDIR(existing.st_mode):
+            return None, None, "output path is a directory: %s" % path
+        if not stat.S_ISREG(existing.st_mode):
+            return None, existing, None
+    return os.path.realpath(path), existing, None
+
+
+def _default_file_mode() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def _write_temp_file(
+    path: str, content: str, existing: Optional[os.stat_result]
+) -> Tuple[Optional[str], Optional[str]]:
     directory = os.path.dirname(os.path.abspath(path))
     temp_path: Optional[str] = None
     try:
@@ -2430,6 +2461,10 @@ def _write_temp_file(path: str, content: str) -> Tuple[Optional[str], Optional[s
             fd, "w", encoding="utf-8", errors="backslashreplace", newline="\n"
         ) as handle:
             handle.write(content)
+        if existing is not None:
+            shutil.copymode(path, temp_path)
+        else:
+            os.chmod(temp_path, _default_file_mode())
     except (OSError, UnicodeError) as exc:
         if temp_path is not None:
             try:
@@ -2441,14 +2476,23 @@ def _write_temp_file(path: str, content: str) -> Tuple[Optional[str], Optional[s
 
 
 def _queue_output(
-    path: str, content: str, prepared: List[Tuple[str, str]]
+    path: str,
+    content: str,
+    prepared: List[Tuple[str, str]],
+    direct: List[Tuple[str, str]],
 ) -> Optional[str]:
-    temp_path, error = _write_temp_file(path, content)
+    resolved, existing, error = _resolve_output_target(path)
     if error is not None:
         return error
+    if resolved is None:
+        direct.append((path, content))
+        return None
+    temp_path, write_error = _write_temp_file(resolved, content, existing)
+    if write_error is not None:
+        return write_error
     if temp_path is None:
         return "failed to prepare output: %s" % path
-    prepared.append((temp_path, path))
+    prepared.append((temp_path, resolved))
     return None
 
 
@@ -2456,6 +2500,7 @@ def _stage_outputs(
     args: argparse.Namespace,
     report: Report,
     prepared: List[Tuple[str, str]],
+    direct: List[Tuple[str, str]],
     stdout_parts: List[str],
 ) -> Optional[str]:
     if args.txt:
@@ -2463,7 +2508,7 @@ def _stage_outputs(
         if args.txt == "-":
             stdout_parts.append(content)
         else:
-            error = _queue_output(str(args.txt), content, prepared)
+            error = _queue_output(str(args.txt), content, prepared, direct)
             if error is not None:
                 return error
     if args.json:
@@ -2471,26 +2516,44 @@ def _stage_outputs(
         if args.json == "-":
             stdout_parts.append(content)
         else:
-            error = _queue_output(str(args.json), content, prepared)
+            error = _queue_output(str(args.json), content, prepared, direct)
             if error is not None:
                 return error
+    return None
+
+
+def _write_direct_output(path: str, content: str) -> Optional[str]:
+    try:
+        with open(
+            path, "w", encoding="utf-8", errors="backslashreplace", newline="\n"
+        ) as handle:
+            handle.write(content)
+    except (OSError, UnicodeError) as exc:
+        return str(exc)
     return None
 
 
 def _write_outputs(args: argparse.Namespace, report: Report) -> Optional[str]:
     stdout_parts: List[str] = []
     prepared: List[Tuple[str, str]] = []
+    direct: List[Tuple[str, str]] = []
     try:
-        error = _stage_outputs(args, report, prepared, stdout_parts)
+        error = _stage_outputs(args, report, prepared, direct, stdout_parts)
         if error is not None:
             return error
-        # All files are written next to their targets first, so a failure on
-        # the second output cannot leave the first one partially updated.
+        # All regular files are written next to their targets first, so a
+        # failure on the second output cannot leave the first one partially
+        # updated. Devices, FIFOs and other non-regular targets are written
+        # through directly instead of being replaced.
         for temp_path, target in prepared:
             try:
                 os.replace(temp_path, target)
             except OSError as exc:
                 return str(exc)
+        for path, content in direct:
+            error = _write_direct_output(path, content)
+            if error is not None:
+                return error
         for part in stdout_parts:
             sys.stdout.write(part)
         return None
@@ -2504,10 +2567,11 @@ def _write_outputs(args: argparse.Namespace, report: Report) -> Optional[str]:
 
 @contextmanager
 def _open_input(path: str) -> Iterator[bytes]:
-    """Read-only mmap for non-empty files, with bytes fallback for odd cases."""
+    """Read-only mmap for regular non-empty files, bytes fallback otherwise."""
     with open(path, "rb") as handle:
-        if os.fstat(handle.fileno()).st_size == 0:
-            yield b""
+        info = os.fstat(handle.fileno())
+        if info.st_size == 0 or not stat.S_ISREG(info.st_mode):
+            yield handle.read()
             return
         try:
             mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
