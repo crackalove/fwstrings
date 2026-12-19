@@ -1,32 +1,147 @@
+import bz2
+import io
 import json
+import math
+import os
+import random
 import struct
+import subprocess
 import sys
+import tarfile
+import tempfile
 import unittest
+import zipfile
+import zlib
 from argparse import Namespace
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
-import fwstrings
+import fwstrings  # noqa: E402
+
+SCRIPT = ROOT / "fwstrings.py"
 
 
-def make_elf(machine=0x28):
-    header = bytearray(64)
+def make_elf(
+    machine=0x28,
+    *,
+    bits=32,
+    endian="little",
+    ei_version=1,
+    e_version=1,
+    ehsize=None,
+):
+    header_size = 64 if bits == 64 else 52
+    header = bytearray(header_size)
     header[0:4] = b"\x7fELF"
-    header[4] = 1  # 32-bit
-    header[5] = 1  # little-endian
-    header[6] = 1
-    struct.pack_into("<H", header, 18, machine)
+    header[4] = 2 if bits == 64 else 1
+    header[5] = 2 if endian == "big" else 1
+    header[6] = ei_version
+    fmt = ">" if endian == "big" else "<"
+    struct.pack_into(fmt + "H", header, 16, 2)  # e_type
+    struct.pack_into(fmt + "H", header, 18, machine)
+    struct.pack_into(fmt + "I", header, 20, e_version)
+    ehsize_offset = 52 if bits == 64 else 40
+    struct.pack_into(fmt + "H", header, ehsize_offset, header_size if ehsize is None else ehsize)
     return bytes(header)
 
 
-def make_pe(machine=0x8664):
-    data = bytearray(0x100)
+def make_pe(machine=0x8664, *, magic=None, opt_size=0xF0, size=0x200):
+    if magic is None:
+        magic = 0x20B if machine in (0x8664, 0x0200, 0xAA64, 0x5064) else 0x10B
+    data = bytearray(max(size, 0x9A))
     data[0:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, 0x80)
     data[0x80:0x84] = b"PE\0\0"
     struct.pack_into("<H", data, 0x84, machine)
-    return bytes(data)
+    struct.pack_into("<H", data, 0x94, opt_size)
+    struct.pack_into("<H", data, 0x98, magic)
+    return bytes(data[:size])
+
+
+def make_uimage(
+    payload=b"payload data",
+    *,
+    arch=2,
+    comp=0,
+    bad_hcrc=False,
+    bad_dcrc=False,
+    payload_cut=0,
+):
+    header = bytearray(64)
+    struct.pack_into(">I", header, 0, 0x27051956)
+    struct.pack_into(">I", header, 12, len(payload))
+    struct.pack_into(">I", header, 16, 0x80008000)
+    struct.pack_into(">I", header, 20, 0x80008000)
+    dcrc = zlib.crc32(payload) & 0xFFFFFFFF
+    if bad_dcrc:
+        dcrc ^= 1
+    struct.pack_into(">I", header, 24, dcrc)
+    header[28] = 5  # Linux
+    header[29] = arch
+    header[30] = 2  # RAM disk
+    header[31] = comp
+    header[32:44] = b"fw 1.0\x00\x00\x00\x00\x00\x00"
+    hcrc = zlib.crc32(header) & 0xFFFFFFFF
+    if bad_hcrc:
+        hcrc ^= 1
+    struct.pack_into(">I", header, 4, hcrc)
+    body = payload[:len(payload) - payload_cut] if payload_cut else payload
+    return bytes(header) + body
+
+
+def make_fat(cpus, *, endian=">"):
+    magic = struct.pack(endian + "I", 0xCAFEBABE)
+    header = bytearray(magic + struct.pack(endian + "I", len(cpus)))
+    body = bytearray()
+    offset = 8 + 20 * len(cpus)
+    for cpu in cpus:
+        header += struct.pack(endian + "IIIII", cpu, 0, offset, 16, 2)
+        body += b"\x00" * 16
+        offset += 16
+    return bytes(header) + bytes(body)
+
+
+def make_cortex_m(sp=0x20005000, reset=0x080001C1, handlers=()):
+    words = [sp, reset] + list(handlers)
+    words += [0] * (16 - len(words))
+    return struct.pack("<16I", *words[:16]) + b"\x00" * 64
+
+
+def make_args(**overrides):
+    values = {
+        "min_len": 4,
+        "max_strings": 100,
+        "unique": False,
+        "block_size": 64,
+        "map_width": 72,
+        "strings_limit": 40,
+        "utf16_any_offset": False,
+        "encodings": "ascii,utf16le",
+        "json": None,
+        "txt": None,
+        "no_color": True,
+        "quiet": False,
+        "file": "sample.bin",
+    }
+    values.update(overrides)
+    return Namespace(**values)
+
+
+def run_cli(*args, env=None):
+    merged = dict(os.environ)
+    if env:
+        merged.update(env)
+    return subprocess.run(
+        [sys.executable, str(SCRIPT)] + [str(arg) for arg in args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=merged,
+        cwd=str(ROOT),
+    )
 
 
 class FormatTests(unittest.TestCase):
@@ -36,12 +151,14 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(fmt.arch, "ARM")
         self.assertEqual(fmt.bits, 32)
         self.assertEqual(fmt.endian, "little")
+        self.assertEqual(fmt.status, "ok")
 
     def test_pe_x64(self):
         fmt = fwstrings.detect_format(make_pe(0x8664))
         self.assertEqual(fmt.kind, "pe")
         self.assertEqual(fmt.arch, "x86-64")
         self.assertEqual(fmt.bits, 64)
+        self.assertEqual(fmt.status, "ok")
 
     def test_raw(self):
         fmt = fwstrings.detect_format(b"\x00" * 128)
@@ -53,6 +170,259 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(arch["best"]["name"], "AArch64")
         self.assertIn("format header", arch["best"]["confidence"])
 
+    def test_big_endian_elf32_and_elf64(self):
+        fmt32 = fwstrings.detect_format(make_elf(0x08, bits=32, endian="big"))
+        self.assertEqual(fmt32.status, "ok")
+        self.assertEqual(fmt32.arch, "MIPS")
+        self.assertEqual(fmt32.endian, "big")
+        fmt64 = fwstrings.detect_format(make_elf(0x3E, bits=64, endian="big"))
+        self.assertEqual(fmt64.status, "ok")
+        self.assertEqual(fmt64.arch, "x86-64")
+        self.assertEqual(fmt64.bits, 64)
+
+
+class HeaderValidationTests(unittest.TestCase):
+    def test_elf_inconsistent_fields_are_suspect(self):
+        cases = {
+            "EI_VERSION": make_elf(ei_version=0),
+            "e_version": make_elf(e_version=2),
+            "e_ehsize": make_elf(ehsize=0x30),
+        }
+        for needle, data in cases.items():
+            with self.subTest(field=needle):
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, "elf")
+                self.assertEqual(fmt.status, "suspect")
+                self.assertIn(needle, fmt.detail)
+                self.assertEqual(fmt.arch, "ARM")
+                arch = fwstrings.detect_arch(data, fmt)
+                self.assertEqual(arch["best"]["name"], "ARM")
+                self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+                self.assertIn("suspect", arch["note"])
+
+    def test_elf_truncated_header_is_reported(self):
+        data = make_elf(0x28)[:30]
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.status, "truncated")
+        self.assertEqual(fmt.arch, "ARM")
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+        self.assertIn("truncated", arch["note"])
+
+    def test_elf_truncated_identification_has_no_arch(self):
+        data = b"\x7fELF" + b"\x00" * 6
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.status, "truncated")
+        self.assertIsNone(fmt.arch)
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertIsNone(arch["best"])
+        self.assertIn("not attempted", arch["note"])
+
+    def test_elf_invalid_class_and_data(self):
+        data = b"\x7fELF\x09\x01\x01" + b"\x00" * 48
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "elf")
+        self.assertEqual(fmt.status, "suspect")
+        self.assertIsNone(fmt.arch)
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertIsNone(arch["best"])
+        self.assertIn("suspect", arch["note"])
+
+    def test_pe_optional_header_validation(self):
+        fmt32 = fwstrings.detect_format(make_pe(0x14C))
+        self.assertEqual(fmt32.status, "ok")
+        self.assertEqual(fmt32.bits, 32)
+        self.assertEqual(fmt32.arch, "x86")
+
+        mismatch = make_pe(0x8664, magic=0x10B)
+        fmt = fwstrings.detect_format(mismatch)
+        self.assertEqual(fmt.status, "suspect")
+        self.assertEqual(fmt.bits, 32)
+        self.assertIn("inconsistent", fmt.detail)
+        arch = fwstrings.detect_arch(mismatch, fmt)
+        self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+
+        missing = make_pe(0x8664, opt_size=0)
+        fmt = fwstrings.detect_format(missing)
+        self.assertEqual(fmt.status, "suspect")
+        self.assertIsNone(fmt.bits)
+        self.assertIn("missing optional header", fmt.detail)
+
+        unknown = make_pe(0x8664, magic=0x999)
+        fmt = fwstrings.detect_format(unknown)
+        self.assertEqual(fmt.status, "suspect")
+        self.assertIsNone(fmt.bits)
+        self.assertIn("unknown optional header magic", fmt.detail)
+
+    def test_pe_truncated_optional_header(self):
+        data = make_pe(0x8664)[:0x99]
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "pe")
+        self.assertEqual(fmt.status, "truncated")
+        self.assertEqual(fmt.arch, "x86-64")
+        self.assertIsNone(fmt.bits)
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+        self.assertIn("truncated", arch["note"])
+
+    def test_uimage_arch_and_crc(self):
+        for arch_id, name in ((2, "ARM"), (5, "MIPS"), (22, "ARM64"), (24, "x86-64")):
+            with self.subTest(arch=name):
+                data = make_uimage(arch=arch_id)
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, "uimage")
+                self.assertEqual(fmt.status, "ok")
+                self.assertEqual(fmt.arch, name)
+                self.assertEqual(fmt.endian, "big")
+                arch = fwstrings.detect_arch(data, fmt)
+                self.assertEqual(arch["best"]["name"], name)
+                self.assertEqual(arch["best"]["confidence"], "high (format header)")
+
+    def test_uimage_bad_checksums_and_payload_truncation(self):
+        bad_hcrc = make_uimage(bad_hcrc=True)
+        fmt = fwstrings.detect_format(bad_hcrc)
+        self.assertEqual(fmt.status, "suspect")
+        self.assertIn("header CRC mismatch", fmt.detail)
+        self.assertEqual(
+            fwstrings.detect_arch(bad_hcrc, fmt)["best"]["confidence"],
+            "low (header inconsistent)",
+        )
+
+        bad_dcrc = make_uimage(bad_dcrc=True)
+        fmt = fwstrings.detect_format(bad_dcrc)
+        self.assertEqual(fmt.status, "suspect")
+        self.assertIn("data CRC mismatch", fmt.detail)
+
+        truncated = make_uimage(payload=b"0123456789", payload_cut=3)
+        fmt = fwstrings.detect_format(truncated)
+        self.assertEqual(fmt.status, "truncated")
+        self.assertIn("exceeds available", fmt.detail)
+        self.assertEqual(fmt.arch, "ARM")
+        arch = fwstrings.detect_arch(truncated, fmt)
+        self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+
+        header_only = make_uimage()[:30]
+        fmt = fwstrings.detect_format(header_only)
+        self.assertEqual(fmt.status, "truncated")
+        self.assertIsNone(fmt.arch)
+        arch = fwstrings.detect_arch(header_only, fmt)
+        self.assertIsNone(arch["best"])
+        self.assertIn("not attempted", arch["note"])
+
+    def test_dtb_totalsize_validation(self):
+        good = b"\xd0\x0d\xfe\xed" + struct.pack(">I", 72) + b"\x00" * 64
+        fmt = fwstrings.detect_format(good)
+        self.assertEqual(fmt.kind, "dtb")
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fmt.endian, "big")
+        self.assertIn("totalsize=72", fmt.detail)
+
+        small = b"\xd0\x0d\xfe\xed" + struct.pack(">I", 20) + b"\x00" * 64
+        fmt = fwstrings.detect_format(small)
+        self.assertEqual(fmt.status, "suspect")
+        self.assertIn("smaller than header", fmt.detail)
+
+        truncated = b"\xd0\x0d\xfe\xed" + struct.pack(">I", 100) + b"\x00" * 10
+        fmt = fwstrings.detect_format(truncated)
+        self.assertEqual(fmt.status, "truncated")
+        self.assertIn("exceeds available", fmt.detail)
+
+    def test_header_status_in_report_and_console(self):
+        data = make_elf(ehsize=0x30)
+        args = make_args()
+        report = fwstrings.build_report("bad.elf", data, args, ["ascii"])
+        self.assertEqual(report["format"]["status"], "suspect")
+        rendered = fwstrings.render_report(report, args, color=False)
+        self.assertIn("[suspect]", rendered)
+        self.assertIn("low (header inconsistent)", rendered)
+
+
+class MachOTests(unittest.TestCase):
+    def test_thin_macho_little_and_big_endian(self):
+        arm64 = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C) + b"\x00" * 24
+        fmt = fwstrings.detect_format(arm64)
+        self.assertEqual(fmt.kind, "macho")
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fmt.arch, "ARM64")
+        self.assertEqual(fmt.bits, 64)
+        self.assertEqual(fmt.endian, "little")
+
+        ppc = b"\xfe\xed\xfa\xce" + struct.pack(">I", 18) + b"\x00" * 20
+        fmt = fwstrings.detect_format(ppc)
+        self.assertEqual(fmt.kind, "macho")
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fmt.arch, "PowerPC")
+        self.assertEqual(fmt.bits, 32)
+        self.assertEqual(fmt.endian, "big")
+
+    def test_thin_macho_truncated_header(self):
+        data = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "macho")
+        self.assertEqual(fmt.status, "truncated")
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+
+    def test_fat_macho_big_endian_lists_arches(self):
+        data = make_fat([0x0100000C, 0x01000007])
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "macho-fat")
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fmt.endian, "big")
+        self.assertIsNone(fmt.bits)
+        self.assertEqual(fmt.arch, "ARM64, x86-64")
+        self.assertIn("ARM64", fmt.label)
+        self.assertIn("nfat_arch=2", fmt.detail)
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertEqual(arch["best"]["name"], "ARM64, x86-64")
+        self.assertEqual(arch["best"]["confidence"], "high (format header)")
+
+    def test_fat_macho_little_endian_cigam(self):
+        data = make_fat([12, 0x01000007], endian="<")
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "macho-fat")
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fmt.endian, "little")
+        self.assertEqual(fmt.arch, "ARM, x86-64")
+
+    def test_java_class_cafebabe_is_not_fat_macho(self):
+        for suffix in (
+            struct.pack(">H", 52),  # Java 8: minor=0, major=52
+            struct.pack(">I", 0),  # nfat_arch=0
+            struct.pack(">I", 1000),  # absurd nfat_arch
+        ):
+            with self.subTest(suffix=suffix):
+                data = b"\xca\xfe\xba\xbe" + suffix + b"\x00" * 64
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, "raw")
+
+    def test_fat_macho_truncated_table(self):
+        data = struct.pack(">II", 0xCAFEBABE, 2) + b"\x00" * 4
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "macho-fat")
+        self.assertEqual(fmt.status, "truncated")
+        self.assertIsNone(fmt.arch)
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertIsNone(arch["best"])
+        self.assertIn("not attempted", arch["note"])
+
+    def test_fat_macho_slice_out_of_bounds(self):
+        header = struct.pack(">II", 0xCAFEBABE, 1)
+        entry = struct.pack(">IIIII", 0x0100000C, 0, 28, 4096, 2)
+        data = header + entry + b"\x00" * 16
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "macho-fat")
+        self.assertEqual(fmt.status, "truncated")
+        self.assertEqual(fmt.arch, "ARM64")
+        self.assertIn("out of bounds", fmt.detail)
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+
+    def test_fat_macho_truncated_header(self):
+        fmt = fwstrings.detect_format(b"\xca\xfe\xba\xbe")
+        self.assertEqual(fmt.kind, "macho-fat")
+        self.assertEqual(fmt.status, "truncated")
+
 
 class ArchHeuristicTests(unittest.TestCase):
     def test_cortex_m_vector_table(self):
@@ -63,11 +433,62 @@ class ArchHeuristicTests(unittest.TestCase):
         self.assertEqual(arch["best"]["name"], "ARM Cortex-M")
         self.assertGreaterEqual(arch["best"]["score"], 6)
 
+    def test_cortex_m_handler_table_near_reset(self):
+        handlers = [
+            0x08000201, 0, 0x08000241, 0, 0x08000281, 0,
+            0x20000002, 0x20000004, 0x20000006, 0, 0, 0, 0, 0,
+        ]
+        data = make_cortex_m(sp=0x24008000, reset=0x080001C1, handlers=handlers)
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertEqual(arch["best"]["name"], "ARM Cortex-M")
+        self.assertGreaterEqual(arch["best"]["score"], 6)
+        evidence = " ".join(arch["best"]["evidence"])
+        self.assertIn("11/14", evidence)
+
+    def test_cortex_m_structural_checks_reject_bad_vectors(self):
+        far_handlers = [0x20000002] * 14
+        cases = {
+            "sp out of range": make_cortex_m(sp=0x08005000),
+            "sp past ram end": make_cortex_m(sp=0x40000000),
+            "sp misaligned": make_cortex_m(sp=0x20005004),
+            "reset even": make_cortex_m(reset=0x080001C0),
+            "no handler evidence": make_cortex_m(handlers=far_handlers),
+        }
+        for label, data in cases.items():
+            with self.subTest(case=label):
+                arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+                names = [item["name"] for item in arch["candidates"]]
+                self.assertNotIn("ARM Cortex-M", names)
+
+    def test_arm_ldr_pc_vector(self):
+        data = struct.pack("<8I", *([0xE59FF018] * 8)) + b"\x00" * 64
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNotNone(arch["best"])
+        self.assertEqual(arch["best"]["name"], "ARM")
+        self.assertGreaterEqual(arch["best"]["score"], 4)
+
+    def test_arm_non_al_condition_and_sparse_branches_are_ignored(self):
+        non_al = struct.pack("<8I", *([0x1A0000FF] * 8)) + b"\x00" * 64
+        arch = fwstrings.detect_arch(non_al, fwstrings.detect_format(non_al))
+        self.assertNotIn("ARM", [item["name"] for item in arch["candidates"]])
+
+        sparse = struct.pack("<I", 0xEA000000) + b"\x00" * 64
+        arch = fwstrings.detect_arch(sparse, fwstrings.detect_format(sparse))
+        self.assertNotIn("ARM", [item["name"] for item in arch["candidates"]])
+
     def test_aarch64_prologue(self):
         data = bytes.fromhex("fd7bbfa9d503201fc0035fd6")
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNotNone(arch["best"])
         self.assertEqual(arch["best"]["name"], "AArch64")
+
+    def test_leading_padding_is_skipped(self):
+        prologue = bytes.fromhex("fd7bbfa9d503201fc0035fd6")
+        for pad in (b"\x00", b"\xff"):
+            with self.subTest(pad=pad):
+                data = pad * 64 + prologue
+                arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+                self.assertEqual(arch["best"]["name"], "AArch64")
 
     def test_x86_prologue(self):
         data = b"\x55\x48\x89\xe5\x48\x83\xec\x20\xcc\xcc\xcc"
@@ -75,17 +496,55 @@ class ArchHeuristicTests(unittest.TestCase):
         self.assertIsNotNone(arch["best"])
         self.assertEqual(arch["best"]["name"], "x86 / x86-64")
 
+    def test_x86_width_neutral_rules_use_unknown_width_name(self):
+        data = b"\x0f\x1f\x84\x00" + b"\x00" * 32
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        names = [item["name"] for item in arch["candidates"]]
+        self.assertIn("x86/x86-64 (width unknown)", names)
+        self.assertNotIn("x86 / x86-64", names)
+
+    def test_weak_only_x86_padding_is_capped(self):
+        data = b"\xcc" * 128
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNone(arch["best"])
+        candidates = [item for item in arch["candidates"] if item["name"] == "x86/x86-64 (width unknown)"]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["score"], 2)
+        self.assertEqual(candidates[0]["confidence"], "low")
+
+    def test_single_rule_hit_below_threshold_is_not_best(self):
+        data = struct.pack("<I", 0xA9BF7BFD)
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNone(arch["best"])
+
     def test_mips_prologue(self):
         data = struct.pack(">II", 0x27BDFFE0, 0xAFBF001C)
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNotNone(arch["best"])
         self.assertIn("MIPS", arch["best"]["name"])
 
+    def test_mips_single_addiu_sp_is_not_best(self):
+        data = struct.pack(">I", 0x27BDFFE0)
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNone(arch["best"])
+        self.assertEqual(arch["candidates"][0]["name"], "MIPS (big-endian)")
+        self.assertEqual(arch["candidates"][0]["score"], 3)
+
     def test_riscv_prologue(self):
         data = struct.pack("<III", 0xFF010113, 0x00112023, 0x00008067)
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNotNone(arch["best"])
         self.assertIn("RISC-V", arch["best"]["name"])
+
+    def test_random_4k_blocks_no_false_best(self):
+        rng = random.Random(1)
+        hits = 0
+        for _ in range(2000):
+            block = rng.randbytes(4096)
+            arch = fwstrings.detect_arch(block, fwstrings.detect_format(block))
+            if arch["best"] is not None:
+                hits += 1
+        self.assertLessEqual(hits, 3)
 
 
 class StringTests(unittest.TestCase):
@@ -111,9 +570,56 @@ class StringTests(unittest.TestCase):
             [(len(prefix), "proshivka")],
         )
 
-    def test_utf16le_odd_aligned_after_single_binary_byte(self):
+    def test_utf16le_odd_aligned_skipped_by_default(self):
         data = b"A" + "hello".encode("utf-16le") + b"\x00\x00"
         hits = fwstrings.extract_strings(data, 4, ["utf16le"], 100)["utf16le"]
+        self.assertEqual(hits, [])
+
+    def test_utf16le_odd_aligned_with_any_offset(self):
+        data = b"A" + "hello".encode("utf-16le") + b"\x00\x00"
+        hits = fwstrings.extract_strings(
+            data, 4, ["utf16le"], 100, any_offset=True
+        )["utf16le"]
+        self.assertEqual(
+            [(hit["offset"], hit["text"]) for hit in hits],
+            [(1, "hello")],
+        )
+
+    def test_utf16le_realign_after_ascii_prefix(self):
+        data = b"ABCD\x00" + "hello".encode("utf-16le") + b"\x00\x00"
+        hits = fwstrings.extract_strings(data, 4, ["utf16le"], 100)["utf16le"]
+        self.assertEqual(
+            [(hit["offset"], hit["text"]) for hit in hits],
+            [(5, "hello")],
+        )
+
+    def test_utf16le_realign_min_len_boundary(self):
+        data = b"ABCD\x00" + "hi".encode("utf-16le")
+        self.assertEqual(
+            fwstrings.extract_strings(data, 3, ["utf16le"], 100)["utf16le"],
+            [],
+        )
+        hits = fwstrings.extract_strings(data, 2, ["utf16le"], 100)["utf16le"]
+        self.assertEqual(
+            [(hit["offset"], hit["text"]) for hit in hits],
+            [(5, "hi")],
+        )
+
+    def test_utf16be_even_offset_and_any_offset(self):
+        data = b"\x00\x00" + "hello".encode("utf-16be") + b"\x00\x00"
+        hits = fwstrings.extract_strings(data, 4, ["utf16be"], 100)["utf16be"]
+        self.assertEqual(
+            [(hit["offset"], hit["text"]) for hit in hits],
+            [(2, "hello")],
+        )
+        odd = b"A" + "hello".encode("utf-16be")
+        self.assertEqual(
+            fwstrings.extract_strings(odd, 4, ["utf16be"], 100)["utf16be"],
+            [],
+        )
+        hits = fwstrings.extract_strings(
+            odd, 4, ["utf16be"], 100, any_offset=True
+        )["utf16be"]
         self.assertEqual(
             [(hit["offset"], hit["text"]) for hit in hits],
             [(1, "hello")],
@@ -128,6 +634,54 @@ class StringTests(unittest.TestCase):
         data = b"abcd\x00efgh\x00ijkl\x00"
         hits = fwstrings.extract_strings(data, 4, ["ascii"], 2)["ascii"]
         self.assertEqual(len(hits), 2)
+
+    def test_max_strings_unique_dedupes_before_limit(self):
+        data = b"same\x00" * 20
+        extraction = fwstrings.extract_strings_detailed(
+            data, 4, ["ascii"], 1, unique=True
+        )
+        self.assertEqual(
+            extraction.strings["ascii"], [{"offset": 0, "text": "same"}]
+        )
+        self.assertFalse(extraction.truncated["ascii"])
+
+        data = b"same\x00same\x00alpha\x00"
+        extraction = fwstrings.extract_strings_detailed(
+            data, 4, ["ascii"], 2, unique=True
+        )
+        self.assertEqual(
+            [hit["text"] for hit in extraction.strings["ascii"]],
+            ["same", "alpha"],
+        )
+        self.assertFalse(extraction.truncated["ascii"])
+
+        extraction = fwstrings.extract_strings_detailed(
+            data, 4, ["ascii"], 1, unique=True
+        )
+        self.assertEqual(
+            [hit["text"] for hit in extraction.strings["ascii"]], ["same"]
+        )
+        self.assertTrue(extraction.truncated["ascii"])
+
+    def test_max_strings_exact_fit_is_not_truncated(self):
+        data = b"abcd\x00efgh\x00"
+        extraction = fwstrings.extract_strings_detailed(
+            data, 4, ["ascii"], 2, unique=False
+        )
+        self.assertEqual(len(extraction.strings["ascii"]), 2)
+        self.assertFalse(extraction.truncated["ascii"])
+
+    def test_min_len_validation(self):
+        for bad in (0, fwstrings.MAX_MIN_LEN + 1, 1000000000000):
+            with self.subTest(min_len=bad):
+                with self.assertRaises(ValueError):
+                    fwstrings.extract_strings(b"abc", bad, ["ascii"], 10)
+        self.assertEqual(
+            fwstrings.extract_strings(
+                b"abc", fwstrings.MAX_MIN_LEN, ["ascii"], 10
+            )["ascii"],
+            [],
+        )
 
 
 class EntropyTests(unittest.TestCase):
@@ -147,17 +701,207 @@ class EntropyTests(unittest.TestCase):
         self.assertEqual(fwstrings.entropy_class(3.5), "low")
         self.assertEqual(fwstrings.entropy_class(0.0), "sparse")
 
+    def test_no_negative_zero(self):
+        value = fwstrings.shannon_entropy(b"\x00" * 128)
+        self.assertEqual(value, 0.0)
+        self.assertGreater(math.copysign(1.0, value), 0.0)
+        self.assertEqual(repr(value), "0.0")
+
+    def test_entropy_threshold_scales_with_block_size(self):
+        expected_4096 = 8.0 - 255.0 / (2.0 * 4096 * math.log(2.0))
+        self.assertAlmostEqual(
+            fwstrings.expected_uniform_entropy(4096), expected_4096, places=6
+        )
+        self.assertEqual(fwstrings.expected_uniform_entropy(16), 3.942)
+        self.assertEqual(fwstrings.expected_uniform_entropy(64), 5.766)
+        threshold_64 = fwstrings.entropy_high_threshold(64)
+        self.assertAlmostEqual(threshold_64, 7.5 * 5.766 / 8.0, places=6)
+        self.assertEqual(fwstrings.entropy_class(threshold_64, 64), "high")
+        self.assertNotEqual(
+            fwstrings.entropy_class(threshold_64 - 0.001, 64), "high"
+        )
+        threshold_4096 = fwstrings.entropy_high_threshold(4096)
+        self.assertLess(threshold_4096, 7.5)
+        self.assertEqual(fwstrings.entropy_class(threshold_4096, 4096), "high")
+
+    def test_random_data_is_high_entropy_across_block_sizes(self):
+        rng = random.Random(20261219)
+        data = rng.randbytes(1024 * 1024)
+        for block_size in (4096, 1024, 256, 64):
+            with self.subTest(block_size=block_size):
+                blocks = fwstrings.entropy_blocks(data, block_size)
+                summary = fwstrings.entropy_summary(blocks, block_size, block_size)
+                self.assertGreaterEqual(summary["high_pct"], 99.0)
+                self.assertFalse(summary["block_size_adjusted"])
+
+    def test_partial_tail_block_excluded_from_statistics(self):
+        data = b"\x00" * 64 + bytes(range(64)) + bytes(range(63))
+        blocks = fwstrings.entropy_blocks(data, 64)
+        self.assertEqual(len(blocks), 3)
+        self.assertFalse(blocks[0]["partial"])
+        self.assertFalse(blocks[1]["partial"])
+        self.assertTrue(blocks[2]["partial"])
+        self.assertEqual(blocks[2]["size"], 63)
+        summary = fwstrings.entropy_summary(blocks, 64, 64)
+        self.assertEqual(summary["complete_blocks"], 2)
+        self.assertEqual(summary["partial_blocks"], 1)
+        expected_mean = round((blocks[0]["entropy"] + blocks[1]["entropy"]) / 2, 4)
+        self.assertEqual(summary["mean"], expected_mean)
+        self.assertEqual(summary["max"], blocks[1]["entropy"])
+        self.assertEqual(summary["max_offset"], 64)
+        self.assertEqual(summary["high_pct"], 50.0)
+        self.assertIs(summary["blocks"][2], blocks[2])
+
+    def test_effective_block_size_enforces_block_cap(self):
+        self.assertEqual(fwstrings.effective_block_size(1024, 64), 64)
+        self.assertEqual(fwstrings.effective_block_size(0, 16), 16)
+        self.assertEqual(
+            fwstrings.effective_block_size(16 * 1024 * 1024, 16), 256
+        )
+        big = fwstrings.MAX_ENTROPY_BLOCKS * 16
+        adjusted = fwstrings.effective_block_size(big + 1, 16)
+        self.assertEqual(adjusted, 32)
+        self.assertLessEqual((big + 1 + adjusted - 1) // adjusted, fwstrings.MAX_ENTROPY_BLOCKS)
+        self.assertEqual(
+            fwstrings.effective_block_size(16 * 1024 * 1024, 4096), 4096
+        )
+
+    def test_block_size_adjustment_is_reported(self):
+        data = b"\x00" * (fwstrings.MAX_ENTROPY_BLOCKS * 16 + 1)
+        args = make_args(block_size=16)
+        report = fwstrings.build_report("big.bin", data, args, ["ascii"])
+        entropy = report["entropy"]
+        self.assertEqual(entropy["requested_block_size"], 16)
+        self.assertEqual(entropy["block_size"], 32)
+        self.assertTrue(entropy["block_size_adjusted"])
+        self.assertLessEqual(len(entropy["blocks"]), fwstrings.MAX_ENTROPY_BLOCKS)
+        rendered = fwstrings.render_report(report, args, color=False)
+        self.assertIn("auto-adjusted from 16 to 32", rendered)
+        self.assertIn("partial trailing block excluded", rendered)
+
 
 class CarveTests(unittest.TestCase):
     def test_gzip_at_offset(self):
-        data = b"\x00" * 100 + b"\x1f\x8b\x08" + b"payload"
+        header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03"
+        data = b"\x00" * 100 + header + b"\x03\x00" + b"payload"
         hits = fwstrings.carve_signatures(data)
-        self.assertTrue(any(hit["offset"] == 100 and hit["type"] == "gzip" for hit in hits))
+        self.assertTrue(
+            any(hit["offset"] == 100 and hit["type"] == "gzip" for hit in hits)
+        )
 
     def test_header_not_reported_as_embedded(self):
         data = b"\x1f\x8b\x08" + b"\x00" * 64
         hits = fwstrings.carve_signatures(data)
         self.assertFalse(any(hit["offset"] == 0 for hit in hits))
+
+    def test_bzip2_detected_and_carved_at_offset(self):
+        stream = bz2.compress(b"hello bzip2 firmware\n" * 8)
+        fmt = fwstrings.detect_format(stream)
+        self.assertEqual(fmt.kind, "bzip2")
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fwstrings.carve_signatures(stream), [])
+        hits = fwstrings.carve_signatures(b"\x00" * 123 + stream)
+        self.assertIn({"offset": 123, "type": "bzip2"}, hits)
+
+    def test_bzip2_validator_checks_level_and_block_magic(self):
+        bad_level = b"BZh0" + b"1AY&SY" + b"\x00" * 16
+        self.assertEqual(fwstrings.detect_format(bad_level).kind, "raw")
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 20 + bad_level), []
+        )
+        no_block_magic = b"BZh9" + b"not a block magic"
+        self.assertEqual(fwstrings.detect_format(no_block_magic).kind, "raw")
+        good = b"BZh9" + b"1AY&SY" + b"\x00" * 16
+        self.assertEqual(fwstrings.detect_format(good).kind, "bzip2")
+        self.assertIn(
+            {"offset": 20, "type": "bzip2"},
+            fwstrings.carve_signatures(b"\x00" * 20 + good),
+        )
+
+    def test_tar_detected_and_carved_at_container_offset(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            payload = b"hello tar world\n"
+            info = tarfile.TarInfo("hello.txt")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        tar_data = buffer.getvalue()
+        fmt = fwstrings.detect_format(tar_data)
+        self.assertEqual(fmt.kind, "tar")
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fwstrings.carve_signatures(tar_data), [])
+        hits = fwstrings.carve_signatures(b"\x00" * 100 + tar_data)
+        self.assertIn({"offset": 100, "type": "tar"}, hits)
+        self.assertNotIn({"offset": 357, "type": "tar"}, hits)
+
+    def test_tar_magic_without_header_offset_is_not_carved(self):
+        data = b"\x00" * 10 + b"ustar" + b"\x00" * 500
+        self.assertFalse(
+            any(hit["type"] == "tar" for hit in fwstrings.carve_signatures(data))
+        )
+        self.assertEqual(fwstrings.detect_format(data).kind, "raw")
+
+    def test_signature_validators_reject_forged_magics(self):
+        bad_gzip_flags = b"\x1f\x8b\x08\x20" + b"\x00" * 16
+        self.assertEqual(fwstrings.detect_format(bad_gzip_flags).kind, "raw")
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 10 + bad_gzip_flags), []
+        )
+        truncated_gzip = b"\x1f\x8b\x08\x00"
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 10 + truncated_gzip), []
+        )
+        bad_jpeg = b"\xff\xd8\xff\x00" + b"\x00" * 16
+        self.assertEqual(fwstrings.detect_format(bad_jpeg).kind, "raw")
+        good_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+        self.assertEqual(fwstrings.detect_format(good_jpeg).kind, "jpeg")
+        self.assertIn(
+            {"offset": 10, "type": "JPEG"},
+            fwstrings.carve_signatures(b"\x00" * 10 + good_jpeg),
+        )
+        bad_zip = b"PK\x03\x04" + struct.pack("<H", 5) + b"\x00" * 16
+        self.assertEqual(fwstrings.detect_format(bad_zip).kind, "raw")
+        good_zip = b"PK\x03\x04" + struct.pack("<H", 20) + b"\x00" * 16
+        self.assertEqual(fwstrings.detect_format(good_zip).kind, "zip")
+
+    def test_zip_and_other_embedded_containers(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("a.txt", "hello")
+        zip_data = buffer.getvalue()
+        self.assertEqual(fwstrings.detect_format(zip_data).kind, "zip")
+        self.assertEqual(fwstrings.carve_signatures(zip_data), [])
+        self.assertIn(
+            {"offset": 77, "type": "ZIP"},
+            fwstrings.carve_signatures(b"\x00" * 77 + zip_data),
+        )
+        samples = (
+            (b"hsqs", "squashfs", "squashfs (LE)"),
+            (b"sqsh", "squashfs", "squashfs (BE)"),
+            (b"\x45\x3d\xcd\x28", "cramfs", "cramfs"),
+            (b"UBI#", "ubi", "UBI"),
+            (b"ANDROID!", "android-boot", "Android boot image"),
+        )
+        for magic, kind, carve_name in samples:
+            with self.subTest(kind=kind):
+                data = magic + b"\x00" * 64
+                self.assertEqual(fwstrings.detect_format(data).kind, kind)
+                hits = fwstrings.carve_signatures(b"\x00" * 33 + data)
+                self.assertIn({"offset": 33, "type": carve_name}, hits)
+
+    def test_failed_uimage_or_dtb_validation_is_not_carved(self):
+        bad_uimage = make_uimage(bad_hcrc=True)
+        self.assertEqual(fwstrings.detect_format(bad_uimage).status, "suspect")
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 40 + bad_uimage), []
+        )
+        bad_dtb = b"\xd0\x0d\xfe\xed" + struct.pack(">I", 20) + b"\x00" * 64
+        self.assertEqual(fwstrings.detect_format(bad_dtb).status, "suspect")
+        self.assertEqual(fwstrings.carve_signatures(b"\x00" * 40 + bad_dtb), [])
+
+    def test_random_32mb_has_no_carved_signatures(self):
+        data = random.Random(0).randbytes(32 * 1024 * 1024)
+        self.assertEqual(fwstrings.carve_signatures(data), [])
 
 
 class ReportTests(unittest.TestCase):
@@ -165,29 +909,184 @@ class ReportTests(unittest.TestCase):
         data = struct.pack("<II", 0x20005000, 0x080001C1) + b"\x00" * 64
         data += b"hello firmware\x00"
         data += b"\x1f\x8b\x08" + b"\x00" * 16
-        args = Namespace(min_len=4, max_strings=100, unique=False, block_size=64)
+        args = make_args()
         report = fwstrings.build_report("sample.bin", data, args, ["ascii"])
         encoded = json.dumps(report)
         decoded = json.loads(encoded)
         self.assertEqual(decoded["tool"], "fwstrings")
+        self.assertEqual(decoded["version"], "1.1.0")
         self.assertEqual(decoded["format"]["kind"], "raw")
+        self.assertEqual(decoded["format"]["status"], "ok")
         self.assertEqual(decoded["arch"]["best"]["name"], "ARM Cortex-M")
         self.assertGreater(decoded["size"], 0)
         self.assertIn("strings", decoded)
+        self.assertIn("strings_truncated", decoded)
+        self.assertIs(decoded["truncated"], False)
         self.assertIn("entropy", decoded)
         self.assertIn("embedded", decoded)
 
     def test_empty_file(self):
-        args = Namespace(min_len=4, max_strings=100, unique=False, block_size=64)
+        args = make_args()
         report = fwstrings.build_report("empty.bin", b"", args, ["ascii"])
         self.assertEqual(report["size"], 0)
         self.assertEqual(report["strings"]["ascii"], [])
         self.assertEqual(report["entropy"]["blocks"], [])
 
     def test_parse_encodings(self):
-        self.assertEqual(fwstrings.parse_encodings("utf16le,ascii"), ["ascii", "utf16le"])
+        self.assertEqual(
+            fwstrings.parse_encodings("utf16le,ascii"), ["ascii", "utf16le"]
+        )
         with self.assertRaises(ValueError):
             fwstrings.parse_encodings("ebcdic")
+
+    def test_strings_truncated_flag_in_json_and_console(self):
+        data = b"aaaa\x00bbbb\x00"
+        args = make_args(max_strings=1)
+        report = fwstrings.build_report("trunc.bin", data, args, ["ascii"])
+        self.assertEqual(report["strings_truncated"], {"ascii": True})
+        self.assertIs(report["truncated"], True)
+        self.assertEqual(len(report["strings"]["ascii"]), 1)
+        rendered = fwstrings.render_report(report, args, color=False)
+        self.assertIn("1+ (truncated, see --max-strings)", rendered)
+
+    def test_report_keeps_partial_block_and_marks_it(self):
+        data = b"\x00" * 64 + bytes(range(64)) + bytes(range(63))
+        args = make_args(block_size=64)
+        report = fwstrings.build_report("partial.bin", data, args, ["ascii"])
+        entropy = report["entropy"]
+        self.assertEqual(len(entropy["blocks"]), 3)
+        self.assertTrue(entropy["blocks"][-1]["partial"])
+        self.assertEqual(entropy["partial_blocks"], 1)
+        self.assertEqual(entropy["high_pct"], 50.0)
+        rendered = fwstrings.render_report(report, args, color=False)
+        self.assertIn("partial trailing block excluded", rendered)
+
+
+class CliTests(unittest.TestCase):
+    def test_version_flag(self):
+        result = run_cli("--version")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "fwstrings 1.1.0")
+
+    def test_huge_min_len_exits_2_without_traceback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00")
+            for bad in ("1000000000000", "70000"):
+                with self.subTest(min_len=bad):
+                    result = run_cli(sample, "--min-len", bad)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertIn("--min-len", result.stderr)
+
+    def test_min_block_size_cli_validator(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample.bin"
+            sample.write_bytes(b"hello fw\x00")
+            bad = run_cli(sample, "--block-size", "15")
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("--block-size", bad.stderr)
+            good = run_cli(
+                sample, "--block-size", "16", "--json", "-", "--quiet"
+            )
+            self.assertEqual(good.returncode, 0, good.stderr)
+            entropy = json.loads(good.stdout)["entropy"]
+            self.assertEqual(entropy["block_size"], 16)
+            self.assertEqual(entropy["partial_blocks"], 1)
+
+    def test_json_and_txt_same_path_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            target = folder / "report.out"
+            target.write_text("keep me", encoding="utf-8")
+            variant = str(folder / "." / "report.out")
+            for txt_arg in (str(target), variant):
+                with self.subTest(txt=txt_arg):
+                    result = run_cli(
+                        "--json", str(target), "--txt", txt_arg, str(SCRIPT)
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("same file", result.stderr)
+                    self.assertEqual(
+                        target.read_text(encoding="utf-8"), "keep me"
+                    )
+            fresh = folder / "fresh.out"
+            result = run_cli("--json", str(fresh), "--txt", str(fresh), str(SCRIPT))
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(fresh.exists())
+
+    def test_json_and_txt_both_stdout_rejected(self):
+        result = run_cli("--json", "-", "--txt", "-", str(SCRIPT))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("share stdout", result.stderr)
+
+    def test_cli_utf16_any_offset_switch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "utf16.bin"
+            sample.write_bytes(b"A" + "hello".encode("utf-16le") + b"\x00\x00")
+            default = run_cli(
+                sample, "--encodings", "utf16le", "--json", "-", "--quiet"
+            )
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(
+                json.loads(default.stdout)["strings"]["utf16le"], []
+            )
+            flagged = run_cli(
+                sample,
+                "--encodings",
+                "utf16le",
+                "--utf16-any-offset",
+                "--json",
+                "-",
+                "--quiet",
+            )
+            self.assertEqual(flagged.returncode, 0, flagged.stderr)
+            self.assertEqual(
+                json.loads(flagged.stdout)["strings"]["utf16le"],
+                [{"offset": 1, "text": "hello"}],
+            )
+
+    def test_cli_writes_txt_and_json_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            sample = folder / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00")
+            txt_path = folder / "strings.txt"
+            json_path = folder / "report.json"
+            result = run_cli(
+                sample,
+                "--txt",
+                str(txt_path),
+                "--json",
+                str(json_path),
+                "--quiet",
+                "--block-size",
+                "64",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+            txt = txt_path.read_text(encoding="utf-8")
+            self.assertIn("0x00000000  ascii   hello firmware", txt)
+            report = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["version"], "1.1.0")
+            self.assertEqual(report["file"], str(sample.resolve()))
+            self.assertEqual(report["format"]["status"], "ok")
+            self.assertIs(report["truncated"], False)
+            self.assertEqual(report["strings"]["ascii"][0]["text"], "hello firmware")
+            self.assertIn("partial", report["entropy"]["blocks"][0])
+
+    def test_unicode_path_survives_ascii_stdio_setting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "тест.bin"
+            sample.write_bytes(b"hello fw\x00")
+            env = {"PYTHONIOENCODING": "ascii"}
+            result = run_cli(
+                sample, "--no-color", "--strings-limit", "2", env=env
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("тест.bin", result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

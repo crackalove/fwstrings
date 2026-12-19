@@ -25,13 +25,17 @@ def build_sample() -> bytes:
     blocks = []
 
     head = bytearray()
-    head += struct.pack("<II", 0x20005000, 0x080001C1)
+    handlers = [0x08000201, 0x08000211] + [0] * 12
+    head += struct.pack("<16I", 0x20005000, 0x080001C1, *handlers)
     head += b"\x00\xb5\x10\xb5\x2d\xe9\xf0\xb5"
     head += b"STM32F407 firmware v1.2.3\x00build: 2026-12-19T10:42:00Z\x00"
     head += b"http://example.com/ota/latest\x00AT+CGMR\r\n\x00"
     head += b"ota: signature check failed\x00"
     head += b"bootloader: 0x08000000, app: 0x08010000\x00"
-    head += b"\x00" + "OTA image v1.2.3".encode("utf-16le") + b"\x00\x00"
+    head += b"\x00"
+    if len(head) & 1:
+        head += b"\x00"
+    head += "OTA image v1.2.3".encode("utf-16le") + b"\x00\x00"
     blocks.append(pad(bytes(head)))
 
     config = bytearray()
@@ -39,12 +43,16 @@ def build_sample() -> bytes:
         config += b"cfg[%02d] = 0x%08x  ; ota_slot=%d\x00" % (i, 0x20001000 + i * 4, i % 2)
     blocks.append(pad(bytes(config)))
 
-    blocks.append(b"\x00" * BLOCK_SIZE)  # zero padding
-    blocks.append(pad(b"\x1f\x8b\x08" + rng.randbytes(BLOCK_SIZE - 3)))  # gzip stream
+    zero_padding = b"\x00" * BLOCK_SIZE
+    blocks.append(zero_padding)  # zero padding
+    # gzip header with clean flags and a valid fixed-Huffman deflate start,
+    # followed by incompressible payload bytes.
+    gzip_head = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00"
+    blocks.append(gzip_head + rng.randbytes(BLOCK_SIZE - len(gzip_head)))
     blocks.append(rng.randbytes(BLOCK_SIZE))  # packed / encrypted data
     blocks.append(rng.randbytes(BLOCK_SIZE))
     blocks.append(pad(b"\x00\xb5\x04\x20\x01\x68\x02\x49" * 128))  # code-like block
-    blocks.append(b"\x00" * BLOCK_SIZE)
+    blocks.append(zero_padding)
 
     urls = bytearray()
     for i in range(24):
@@ -52,12 +60,12 @@ def build_sample() -> bytes:
     blocks.append(pad(bytes(urls)))
 
     blocks.append(rng.randbytes(BLOCK_SIZE))
-    blocks.append(b"\x00" * BLOCK_SIZE)
+    blocks.append(zero_padding)
     blocks.append(pad(b"\xde\xad\xbe\xef" * 256))  # repeating pattern, low entropy
     blocks.append(pad(b"ARM Cortex-M4, FPU, 168 MHz\x00" * 34))
     blocks.append(rng.randbytes(BLOCK_SIZE))
     blocks.append(rng.randbytes(BLOCK_SIZE))
-    blocks.append(b"\x00" * BLOCK_SIZE)
+    blocks.append(zero_padding)
 
     return b"".join(blocks)
 

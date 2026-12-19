@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fwstrings"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Zero-dependency firmware triage: strings, entropy map, container signatures and CPU heuristics."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -26,11 +26,38 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
 ]
+
+[project.urls]
+Homepage = "https://github.com/crackalove/fwstrings"
+Repository = "https://github.com/crackalove/fwstrings"
+Issues = "https://github.com/crackalove/fwstrings/issues"
 
 [project.scripts]
 fwstrings = "fwstrings:cli"
 
 [tool.setuptools]
 py-modules = ["fwstrings"]
+
+[tool.setuptools.dynamic]
+version = { attr = "fwstrings.VERSION" }
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.mypy]
+strict = true

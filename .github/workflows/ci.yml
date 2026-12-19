@@ -29,3 +29,38 @@ jobs:
 
       - name: JSON smoke run
         run: python fwstrings.py fwstrings.py --json - --quiet
+
+      - name: Install package
+        run: python -m pip install .
+
+      - name: Entry point version
+        run: fwstrings --version
+
+      - name: Entry point smoke
+        run: fwstrings fwstrings.py --no-color --strings-limit 5
+
+  lint:
+    name: lint + packaging
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev tools
+        run: python -m pip install mypy ruff build
+
+      - name: Type check
+        run: mypy --strict fwstrings.py
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Complexity check
+        run: ruff check --select C901 --config 'lint.mccabe.max-complexity=10' fwstrings.py
+
+      - name: Build wheel and sdist
+        run: python -m build
