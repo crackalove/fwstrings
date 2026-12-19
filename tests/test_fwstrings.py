@@ -174,7 +174,7 @@ def make_png():
 
 
 def make_sqlite(page_size=4096):
-    header = bytearray(64)
+    header = bytearray(100)
     header[0:16] = b"SQLite format 3\x00"
     struct.pack_into(">H", header, 16, page_size)
     return bytes(header)
@@ -182,6 +182,40 @@ def make_sqlite(page_size=4096):
 
 def make_zstd_frame():
     return b"\x28\xb5\x2f\xfd\x20\x04\x21\x00\x00"
+
+
+def make_lz4_frame(*, content_size=False, dict_id=False):
+    flg = 0x60 | (0x08 if content_size else 0) | (0x01 if dict_id else 0)
+    optional = (b"\x00" * 8 if content_size else b"") + (
+        b"\x00" * 4 if dict_id else b""
+    )
+    return b"\x04\x22\x4d\x18" + bytes([flg, 0x40]) + optional + b"\x00"
+
+
+def make_7z():
+    header = bytearray(32)
+    header[0:6] = b"7z\xbc\xaf\x27\x1c"
+    header[6] = 0
+    header[7] = 4
+    return bytes(header)
+
+
+def make_rar4():
+    return b"Rar!\x1a\x07\x00" + b"\x00" * 13
+
+
+def make_rar5():
+    return b"Rar!\x1a\x07\x01\x00" + b"\x00" * 8
+
+
+def make_pdf(version=b"1.4"):
+    return b"%PDF-" + version + b"\n"
+
+
+def make_jpeg():
+    app0_payload = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    app0 = b"\xff\xe0" + struct.pack(">H", len(app0_payload) + 2) + app0_payload
+    return b"\xff\xd8" + app0 + b"\xff\xd9"
 
 
 def make_gzip_with_fname(payload, filename=b"firmware.bin"):
@@ -430,6 +464,16 @@ class HeaderValidationTests(unittest.TestCase):
         self.assertIsNone(arch["best"])
         self.assertIn("not attempted", arch["note"])
 
+        empty_good = make_uimage(payload=b"")
+        fmt = fwstrings.detect_format(empty_good)
+        self.assertEqual(fmt.kind, "uimage")
+        self.assertEqual(fmt.status, "ok")
+        empty_bad = make_uimage(payload=b"", bad_dcrc=True)
+        fmt = fwstrings.detect_format(empty_bad)
+        self.assertEqual(fmt.kind, "uimage")
+        self.assertEqual(fmt.status, "suspect")
+        self.assertIn("data CRC mismatch", fmt.detail)
+
     def test_dtb_totalsize_validation(self):
         good = b"\xd0\x0d\xfe\xed" + struct.pack(">I", 72) + b"\x00" * 64
         fmt = fwstrings.detect_format(good)
@@ -508,7 +552,7 @@ class MachOTests(unittest.TestCase):
 
     def test_java_class_cafebabe_is_not_fat_macho(self):
         for suffix in (
-            struct.pack(">H", 52),  # Java 8: minor=0, major=52
+            struct.pack(">HH", 0, 52),  # Java 8: minor=0, major=52
             struct.pack(">I", 0),  # nfat_arch=0
             struct.pack(">I", 1000),  # absurd nfat_arch
         ):
@@ -692,6 +736,21 @@ class ArchHeuristicTests(unittest.TestCase):
         self.assertIsNotNone(arch["best"])
         self.assertEqual(arch["best"]["name"], "ARM Cortex-M")
 
+    def test_structural_cortex_m_beats_thumb_noise_across_windows(self):
+        vector = make_cortex_m()
+        chunk = (
+            b"\x00\xb5" * 20 + b"\x00\xbd" * 20 + b"\x00\xbf" * 20
+        ).ljust(4096, b"\x90")
+        data = vector + chunk * 4
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNotNone(arch["best"])
+        self.assertEqual(arch["best"]["name"], "ARM Cortex-M")
+        arm = next(
+            item for item in arch["candidates"] if item["name"] == "ARM"
+        )
+        self.assertLessEqual(arm["score"], 4)
+        self.assertEqual(arm["confidence"], "low")
+
     def test_multiple_windows_find_code_beyond_first_window(self):
         prologue = b"\x55\x48\x89\xe5\x48\x83\xec\x20"
         data = bytearray(b"\x90" * (16 * 4096))
@@ -702,10 +761,18 @@ class ArchHeuristicTests(unittest.TestCase):
         self.assertEqual(arch["best"]["name"], "x86-64")
 
     def test_riscv_prologue(self):
-        data = struct.pack("<III", 0xFF010113, 0x00112023, 0x00008067)
+        data = struct.pack("<III", 0xFF010113, 0x00112623, 0x00008067)
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNotNone(arch["best"])
         self.assertIn("RISC-V", arch["best"]["name"])
+        self.assertIn("sw ra,imm(sp)", " ".join(arch["best"]["evidence"]))
+
+    def test_riscv_stack_frame_without_ret_or_nop_is_best(self):
+        data = struct.pack("<II", 0xFF010113, 0x00112623)
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNotNone(arch["best"])
+        self.assertIn("RISC-V", arch["best"]["name"])
+        self.assertGreaterEqual(arch["best"]["score"], 4)
 
     def test_random_4k_blocks_no_false_best(self):
         rng = random.Random(1)
@@ -775,6 +842,34 @@ class StringTests(unittest.TestCase):
                     [(hit["offset"], hit["text"]) for hit in hits],
                     [(4, "hello")],
                 )
+
+    def test_utf16le_any_offset_does_not_trim_ascii_prefix(self):
+        data = b"AAAAA" + "hello".encode("utf-16le")
+        for min_len in (4, 5):
+            with self.subTest(min_len=min_len):
+                hits = fwstrings.extract_strings(
+                    data, min_len, ["utf16le"], 100, any_offset=True
+                )["utf16le"]
+                self.assertEqual(
+                    [(hit["offset"], hit["text"]) for hit in hits],
+                    [(5, "hello")],
+                )
+
+    def test_utf16le_realign_works_with_min_len_longer_than_prefix(self):
+        data = b"failed\x00" + "proshivka".encode("utf-16le")
+        hits = fwstrings.extract_strings(data, 8, ["utf16le"], 100)["utf16le"]
+        self.assertEqual(
+            [(hit["offset"], hit["text"]) for hit in hits],
+            [(7, "proshivka")],
+        )
+        short_prefix = b"ABCD\x00" + "hello".encode("utf-16le")
+        hits = fwstrings.extract_strings(short_prefix, 5, ["utf16le"], 100)[
+            "utf16le"
+        ]
+        self.assertEqual(
+            [(hit["offset"], hit["text"]) for hit in hits],
+            [(5, "hello")],
+        )
 
     def test_utf16le_long_run_is_stitched(self):
         for text in ("A" * 1026, "B" * 5000):
@@ -925,6 +1020,10 @@ class EntropyTests(unittest.TestCase):
             fwstrings.expected_uniform_entropy(16), 3.942065, places=6
         )
         self.assertAlmostEqual(
+            fwstrings.expected_uniform_entropy(8), 2.972789, places=6
+        )
+        self.assertEqual(fwstrings.expected_uniform_entropy(1), 0.0)
+        self.assertAlmostEqual(
             fwstrings.expected_uniform_entropy(64), 5.765717, places=6
         )
         self.assertAlmostEqual(
@@ -1025,6 +1124,29 @@ class EntropyTests(unittest.TestCase):
         self.assertTrue(report["entropy"]["partial_included"])
         rendered = fwstrings.render_report(report, args, color=False)
         self.assertIn("statistics use the partial block", rendered)
+        map_lines = [
+            line
+            for line in rendered.splitlines()
+            if re.match(r"^  0x[0-9a-f]{8}  [@#+. ]+$", line)
+        ]
+        self.assertEqual(len(map_lines), 1)
+
+    def test_partial_only_entropy_is_calibrated_by_actual_block_size(self):
+        for size in (16, 64, 256, 400):
+            with self.subTest(size=size):
+                data = random.Random(7).randbytes(size)
+                blocks = fwstrings.entropy_blocks(data, 4096)
+                self.assertEqual(len(blocks), 1)
+                block = blocks[0]
+                self.assertEqual(block["size"], size)
+                self.assertTrue(block["partial"])
+                self.assertEqual(
+                    block["class"],
+                    fwstrings.entropy_class(block["entropy"], size),
+                )
+                self.assertEqual(block["class"], "high")
+                summary = fwstrings.entropy_summary(blocks, 4096, 4096)
+                self.assertEqual(summary["high_pct"], 100.0)
 
     def test_empty_file_has_no_partial_statistics(self):
         summary = fwstrings.entropy_summary([], 4096, 4096)
@@ -1189,7 +1311,7 @@ class CarveTests(unittest.TestCase):
         )
         bad_jpeg = b"\xff\xd8\xff\x00" + b"\x00" * 16
         self.assertEqual(fwstrings.detect_format(bad_jpeg).kind, "raw")
-        good_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+        good_jpeg = make_jpeg()
         self.assertEqual(fwstrings.detect_format(good_jpeg).kind, "jpeg")
         self.assertIn(
             {"offset": 10, "type": "JPEG"},
@@ -1221,6 +1343,11 @@ class CarveTests(unittest.TestCase):
             (make_sqlite(), "sqlite", "SQLite database"),
             (make_trx(), "trx", "TRX firmware"),
             (make_zstd_frame(), "zstd", "zstd"),
+            (make_lz4_frame(), "lz4", "lz4"),
+            (make_7z(), "7z", "7-Zip"),
+            (make_rar4(), "rar", "RAR"),
+            (make_rar5(), "rar", "RAR"),
+            (make_pdf(), "pdf", "PDF"),
         )
         for data, kind, carve_name in samples:
             with self.subTest(kind=kind):
@@ -1258,6 +1385,87 @@ class CarveTests(unittest.TestCase):
                 self.assertEqual(fmt.status, "ok")
                 hits = fwstrings.carve_signatures(b"\x00" * 64 + data)
                 self.assertIn({"offset": 64, "type": "gzip"}, hits)
+
+    def test_gzip_optional_fields_are_parsed(self):
+        truncated_fname = b"\x1f\x8b\x08\x08" + b"\x00" * 4 + b"\x00\x03A"
+        fmt = fwstrings.detect_format(truncated_fname)
+        self.assertEqual(fmt.kind, "gzip")
+        self.assertEqual(fmt.status, "truncated")
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 10 + truncated_fname), []
+        )
+        truncated_fextra = (
+            b"\x1f\x8b\x08\x04" + b"\x00" * 4 + b"\x00\x03\x10\x00" + b"\x00" * 3
+        )
+        fmt = fwstrings.detect_format(truncated_fextra)
+        self.assertEqual(fmt.kind, "gzip")
+        self.assertEqual(fmt.status, "truncated")
+        compressed = gzip.compress(b"hello optional fields " * 20, mtime=0)
+        header = bytearray(compressed[:10])
+        header[3] = 0x1C  # FEXTRA | FNAME | FCOMMENT
+        extra = b"\x04\x00ABCD"
+        full = bytes(header) + extra + b"fw.bin\x00" + b"comment\x00" + compressed[10:]
+        fmt = fwstrings.detect_format(full)
+        self.assertEqual(fmt.kind, "gzip")
+        self.assertEqual(fmt.status, "ok")
+        self.assertIn(
+            {"offset": 20, "type": "gzip"},
+            fwstrings.carve_signatures(b"\x00" * 20 + full),
+        )
+
+    def test_pdf_versions_terminator_and_detail(self):
+        for version in (b"1.0", b"1.4", b"1.7", b"2.0"):
+            with self.subTest(version=version):
+                fmt = fwstrings.detect_format(make_pdf(version))
+                self.assertEqual(fmt.kind, "pdf")
+                self.assertEqual(fmt.status, "ok")
+                self.assertEqual(fmt.detail, "PDF version " + version.decode("ascii"))
+        for bad in (b"%PDF-1.X\n", b"%PDF-2.q\n", b"%PDF-3.0\n"):
+            with self.subTest(bad=bad):
+                self.assertEqual(fwstrings.detect_format(bad).kind, "raw")
+        short = fwstrings.detect_format(b"%PDF-1.")
+        self.assertEqual(short.kind, "pdf")
+        self.assertEqual(short.status, "truncated")
+        self.assertEqual(fwstrings.carve_signatures(b"hello %PDF-1.4 world"), [])
+
+    def test_truncated_container_headers_report_truncated(self):
+        cases = (
+            ("png", make_png()[:32]),
+            ("sqlite", make_sqlite()[:99]),
+            ("7z", make_7z()[:31]),
+            ("rar", b"Rar!\x1a\x07\x00"),
+            ("rar", b"Rar!\x1a\x07\x01\x00"),
+            ("lz4", make_lz4_frame(content_size=True)[:10]),
+            ("lz4", make_lz4_frame()[:6]),
+        )
+        for kind, data in cases:
+            with self.subTest(kind=kind, size=len(data)):
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, kind)
+                self.assertEqual(fmt.status, "truncated")
+                self.assertEqual(
+                    fwstrings.carve_signatures(b"\x00" * 16 + data), []
+                )
+
+    def test_lz4_optional_header_fields(self):
+        for content_size, dict_id in ((True, False), (False, True), (True, True)):
+            with self.subTest(content_size=content_size, dict_id=dict_id):
+                data = make_lz4_frame(
+                    content_size=content_size, dict_id=dict_id
+                )
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, "lz4")
+                self.assertEqual(fmt.status, "ok")
+
+    def test_empty_bzip2_stream_detected_and_carved(self):
+        data = bz2.compress(b"")
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "bzip2")
+        self.assertEqual(fmt.status, "ok")
+        self.assertIn(
+            {"offset": 19, "type": "bzip2"},
+            fwstrings.carve_signatures(b"\x00" * 19 + data),
+        )
 
     def test_xz_sqlite_and_tar_containers_still_detected(self):
         xz_data = lzma.compress(b"hello xz firmware " * 20)
@@ -1323,6 +1531,10 @@ class CarveTests(unittest.TestCase):
 
     def test_random_32mb_has_no_carved_signatures(self):
         data = random.Random(0).randbytes(32 * 1024 * 1024)
+        self.assertEqual(fwstrings.carve_signatures(data), [])
+
+    def test_random_8mb_seed14_has_no_carved_signatures(self):
+        data = random.Random(14).randbytes(8 * 1024 * 1024)
         self.assertEqual(fwstrings.carve_signatures(data), [])
 
 
@@ -1653,6 +1865,21 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("error:", stderr.getvalue())
             sample.unlink()
+
+    def test_outputs_with_surrogate_file_name_are_safe(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            json_path = folder / "report.json"
+            txt_path = folder / "strings.txt"
+            args = make_args(json=str(json_path), txt=str(txt_path))
+            report = fwstrings.build_report(
+                "bad\udcff.bin", b"hello firmware\x00", args, ["ascii"]
+            )
+            self.assertIsNone(fwstrings._write_outputs(args, report))
+            parsed = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertTrue(parsed["file"].endswith("bad\udcff.bin"))
+            self.assertIn("bad", txt_path.read_text(encoding="utf-8"))
+            self.assertEqual(list(folder.glob(".fwstrings-*.tmp")), [])
 
     def test_unicode_path_survives_ascii_stdio_setting(self):
         with tempfile.TemporaryDirectory() as temp:

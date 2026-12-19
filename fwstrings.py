@@ -62,6 +62,7 @@ MAX_FAT_ARCH = 30
 TAR_MAGIC_OFFSET = 257
 ARCH_WINDOWS = 16
 UTF16_RUN_LIMIT = 1024
+UTF16_REALIGN_MIN_PREFIX = 2
 
 ENCODINGS = ("ascii", "utf16le", "utf16be")
 DEFAULT_ENCODINGS = ("ascii", "utf16le")
@@ -508,6 +509,35 @@ def _detect_macho(data: bytes) -> Optional[FormatInfo]:
     return None
 
 
+def _gzip_optional_end(
+    data: bytes, start: int, flags: int
+) -> Tuple[Optional[int], Optional[SignatureMatch]]:
+    idx = start
+    if flags & 0x04:
+        if idx + 2 > len(data):
+            return None, SignatureMatch("truncated", "gzip FEXTRA length truncated")
+        extra_len = data[idx] | (data[idx + 1] << 8)
+        idx += 2
+        if idx + extra_len > len(data):
+            return None, SignatureMatch("truncated", "gzip FEXTRA truncated")
+        idx += extra_len
+    for flag, label in ((0x08, "FNAME"), (0x10, "FCOMMENT")):
+        if not flags & flag:
+            continue
+        limit = min(len(data), idx + 65536)
+        end = data.find(b"\x00", idx, limit)
+        if end < 0:
+            if limit < len(data):
+                return None, SignatureMatch("suspect", "gzip %s too long" % label)
+            return None, SignatureMatch("truncated", "gzip %s missing NUL" % label)
+        idx = end + 1
+    if flags & 0x02:
+        if idx + 2 > len(data):
+            return None, SignatureMatch("truncated", "gzip FHCRC truncated")
+        idx += 2
+    return idx, None
+
+
 def _validate_gzip(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 3] != b"\x1f\x8b\x08":
         return None
@@ -523,11 +553,12 @@ def _validate_gzip(data: bytes, pos: int) -> Optional[SignatureMatch]:
         return None
     if data[pos + 9] > 13 and data[pos + 9] != 255:
         return None
-    if pos + 11 > len(data):
+    end, problem = _gzip_optional_end(data, pos + 10, flags)
+    if problem is not None:
+        return problem
+    if end is None or end >= len(data):
         return SignatureMatch("truncated", "gzip deflate stream missing")
-    # With optional fields (FEXTRA/FNAME/FCOMMENT/FHCRC) byte 10 is not the
-    # deflate header, so BTYPE can only be checked for fixed 10-byte headers.
-    if flags & 0x1E == 0 and (data[pos + 10] >> 1) & 0x03 == 3:
+    if (data[end] >> 1) & 0x03 == 3:
         return None
     return SignatureMatch("ok")
 
@@ -599,6 +630,9 @@ def _validate_lz4(data: bytes, pos: int) -> Optional[SignatureMatch]:
         return None
     if bd & 0x8F or (bd >> 4) not in (4, 5, 6, 7):
         return None
+    optional = (8 if flg & 0x08 else 0) + (4 if flg & 0x01 else 0)
+    if pos + 7 + optional > len(data):
+        return SignatureMatch("truncated", "LZ4 frame header truncated")
     return SignatureMatch("ok", "frame descriptor valid")
 
 
@@ -611,20 +645,37 @@ def _validate_bzip2(data: bytes, pos: int) -> Optional[SignatureMatch]:
         return None
     if pos + 10 > len(data):
         return SignatureMatch("truncated", "bzip2 block header truncated")
-    if data[pos + 4:pos + 10] != b"1AY&SY":
-        return None
-    return SignatureMatch("ok")
+    marker = data[pos + 4:pos + 10]
+    if marker == b"1AY&SY":
+        return SignatureMatch("ok")
+    if marker == b"\x17rE8P\x90":
+        if pos + 14 > len(data):
+            return SignatureMatch("truncated", "bzip2 stream footer truncated")
+        return SignatureMatch("ok", "empty stream")
+    return None
 
 
 def _validate_jpeg(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 3] != b"\xff\xd8\xff":
         return None
-    if pos + 3 >= len(data):
-        return None
+    if pos + 4 > len(data):
+        return SignatureMatch("truncated", "JPEG marker truncated")
     marker = data[pos + 3]
-    if 0xE0 <= marker <= 0xEF or marker in (0xDB, 0xFE):
-        return SignatureMatch("ok")
-    return None
+    if not (0xE0 <= marker <= 0xEF or marker in (0xDB, 0xFE)):
+        return None
+    if pos + 6 > len(data):
+        return SignatureMatch("truncated", "JPEG segment length truncated")
+    length = (data[pos + 4] << 8) | data[pos + 5]
+    if length < 2:
+        return None
+    segment_end = pos + 4 + length
+    if segment_end > len(data):
+        return SignatureMatch("truncated", "JPEG segment truncated")
+    if segment_end + 2 > len(data):
+        return SignatureMatch("truncated", "JPEG next marker truncated")
+    if data[segment_end] != 0xFF or data[segment_end + 1] == 0x00:
+        return None
+    return SignatureMatch("ok", "marker 0x%02x segment %d" % (marker, length))
 
 
 def _validate_zip(data: bytes, pos: int) -> Optional[SignatureMatch]:
@@ -641,7 +692,7 @@ def _validate_zip(data: bytes, pos: int) -> Optional[SignatureMatch]:
 def _validate_7z(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 6] != b"7z\xbc\xaf\x27\x1c":
         return None
-    if pos + 8 > len(data):
+    if pos + 32 > len(data):
         return SignatureMatch("truncated", "7-Zip signature header truncated")
     if data[pos + 6] != 0 or data[pos + 7] > 9:
         return None
@@ -655,6 +706,8 @@ def _validate_rar(data: bytes, pos: int) -> Optional[SignatureMatch]:
         return SignatureMatch("truncated", "RAR marker truncated")
     marker = data[pos + 6]
     if marker == 0:
+        if pos + 20 > len(data):
+            return SignatureMatch("truncated", "RAR4 archive header truncated")
         return SignatureMatch("ok", "RAR4 marker")
     if marker != 1:
         return None
@@ -662,13 +715,15 @@ def _validate_rar(data: bytes, pos: int) -> Optional[SignatureMatch]:
         return SignatureMatch("truncated", "RAR5 marker truncated")
     if data[pos + 7] != 0:
         return None
+    if pos + 16 > len(data):
+        return SignatureMatch("truncated", "RAR5 archive header truncated")
     return SignatureMatch("ok", "RAR5 marker")
 
 
 def _validate_png(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 8] != b"\x89PNG\r\n\x1a\n":
         return None
-    if pos + 16 > len(data):
+    if pos + 33 > len(data):
         return SignatureMatch("truncated", "PNG IHDR chunk truncated")
     length = struct.unpack_from(">I", data, pos + 8)[0]
     if length != 13 or data[pos + 12:pos + 16] != b"IHDR":
@@ -676,20 +731,35 @@ def _validate_png(data: bytes, pos: int) -> Optional[SignatureMatch]:
     return SignatureMatch("ok", "IHDR chunk present")
 
 
+PDF_VERSIONS: Tuple[bytes, ...] = tuple(
+    b"1.%d" % digit for digit in range(8)
+) + (b"2.0",)
+
+
 def _validate_pdf(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 5] != b"%PDF-":
         return None
-    if pos + 7 > len(data):
+    if pos + 8 > len(data):
         return SignatureMatch("truncated", "PDF version truncated")
-    if data[pos + 5:pos + 7] not in (b"1.", b"2."):
+    version = data[pos + 5:pos + 8]
+    if version not in PDF_VERSIONS:
         return None
-    return SignatureMatch("ok", "PDF version %s" % data[pos + 5:pos + 7].decode("ascii"))
+    idx = pos + 8
+    spaces = 0
+    while idx < len(data) and data[idx] in (0x20, 0x09) and spaces < 8:
+        idx += 1
+        spaces += 1
+    if idx >= len(data):
+        return SignatureMatch("truncated", "PDF header line terminator missing")
+    if data[idx] not in (0x0A, 0x0D):
+        return None
+    return SignatureMatch("ok", "PDF version %s" % version.decode("ascii"))
 
 
 def _validate_sqlite(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 16] != b"SQLite format 3\x00":
         return None
-    if pos + 18 > len(data):
+    if pos + 100 > len(data):
         return SignatureMatch("truncated", "SQLite header truncated")
     raw = struct.unpack_from(">H", data, pos + 16)[0]
     page_size = 65536 if raw == 1 else raw
@@ -837,7 +907,7 @@ def _validate_uimage(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if 64 + payload > available:
         status = "truncated"
         issues.append("payload=%d exceeds available %d bytes" % (payload, available - 64))
-    elif payload and not _uimage_payload_crc_ok(data, pos, payload, dcrc):
+    elif not _uimage_payload_crc_ok(data, pos, payload, dcrc):
         status = "suspect"
         issues.append("data CRC mismatch")
     header = bytearray(data[pos:pos + 64])
@@ -1088,7 +1158,7 @@ class _CandidateBook:
                 )
                 self._items[name] = target
                 continue
-            target.score += source.score
+            target.score = max(target.score, source.score)
             target.windows += 1
             target.weak_only = target.weak_only and source.weak_only
             target.structural = target.structural or source.structural
@@ -1099,7 +1169,7 @@ class _CandidateBook:
                     target.evidence.append(evidence)
 
     def finalize(self, min_windows: int = 1) -> List[ArchCandidateDict]:
-        out: List[ArchCandidateDict] = []
+        ranked: List[Tuple[int, int, str, ArchCandidateDict]] = []
         for cand in self._items.values():
             if (
                 cand.windows
@@ -1117,16 +1187,21 @@ class _CandidateBook:
                 confidence = "medium"
             else:
                 confidence = "low"
-            out.append(
-                {
-                    "name": self._display_name(cand),
-                    "score": score,
-                    "confidence": confidence,
-                    "evidence": cand.evidence[:6],
-                }
+            display_name = self._display_name(cand)
+            entry: ArchCandidateDict = {
+                "name": display_name,
+                "score": score,
+                "confidence": confidence,
+                "evidence": cand.evidence[:6],
+            }
+            priority = (
+                0
+                if cand.structural and score >= BEST_MIN_SCORE
+                else 1
             )
-        out.sort(key=lambda entry: (-entry["score"], entry["name"]))
-        return out
+            ranked.append((priority, -score, display_name, entry))
+        ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in ranked]
 
     @staticmethod
     def _display_name(cand: Candidate) -> str:
@@ -1176,13 +1251,13 @@ WORD_RULES: Tuple[WordRule, ...] = (
     WordRule("PowerPC (big-endian)", "stwu r1", ">", 0xFFFF0000, (0x94210000,), 3),
     WordRule("PowerPC (big-endian)", "mflr r0", ">", 0xFFFFFFFF, (0x7C0802A6,), 2),
     WordRule("PowerPC (big-endian)", "blr", ">", 0xFFFFFFFF, (0x4E800020,), 1, weak=True),
-    # RISC-V (little-endian): addi sp,sp,imm / sw ra,12(sp) / ret / nop.
+    # RISC-V (little-endian): addi sp,sp,imm / sw ra,imm(sp) / ret / nop.
     WordRule(
         "RISC-V (little-endian)", "addi sp,sp,imm", "<", 0x000FFFFF,
         (0x00010113,), 3,
     ),
     WordRule(
-        "RISC-V (little-endian)", "sw ra,12(sp)", "<", 0xFFFFFFFF,
+        "RISC-V (little-endian)", "sw ra,imm(sp)", "<", 0x01FFF07F,
         (0x00112023,), 1,
     ),
     WordRule("RISC-V (little-endian)", "ret", "<", 0xFFFFFFFF, (0x00008067,), 1, weak=True),
@@ -1553,7 +1628,7 @@ def _utf16le_trim(
     while run_start > 0 and 0x20 <= data[run_start - 1] <= 0x7E:
         run_start -= 1
     run_len = start - run_start
-    if run_len + 1 < min_len:
+    if run_len < UTF16_REALIGN_MIN_PREFIX:
         return start, text, False
     trimmed_text = text[1:]
     if len(trimmed_text) < min_len:
@@ -1571,7 +1646,7 @@ def _normalize_match(
 ) -> Optional[Tuple[int, str]]:
     """Apply the UTF-16LE realignment and offset-alignment filters."""
     trimmed = False
-    if name == "utf16le":
+    if name == "utf16le" and not any_offset:
         trim_result = _utf16le_trim(data, start, text, min_len)
         if trim_result is None:
             return None
@@ -1684,6 +1759,21 @@ HIGH_ENTROPY_NOMINAL = 7.5
 # block sizes (computed from the binomial marginal of each byte category);
 # above 4096 bytes the closed-form bias approximation is accurate enough.
 _UNIFORM_ENTROPY_TABLE: Dict[int, float] = {
+    1: 0.000000,
+    2: 0.996094,
+    3: 1.577156,
+    4: 1.988300,
+    5: 2.306341,
+    6: 2.565494,
+    7: 2.784012,
+    8: 2.972789,
+    9: 3.138852,
+    10: 3.286999,
+    11: 3.420652,
+    12: 3.542340,
+    13: 3.653979,
+    14: 3.757063,
+    15: 3.852774,
     16: 3.942065,
     32: 4.881787,
     64: 5.765717,
@@ -1701,8 +1791,6 @@ def expected_uniform_entropy(block_size: int) -> float:
     """Expected Shannon entropy of uniformly random bytes in a block."""
     if block_size <= 0:
         return 0.0
-    if block_size <= 16:
-        return _UNIFORM_ENTROPY_TABLE[16] * block_size / 16.0
     keys = _UNIFORM_ENTROPY_KEYS
     for index in range(len(keys) - 1):
         low, high = keys[index], keys[index + 1]
@@ -1763,14 +1851,15 @@ def entropy_blocks(data: bytes, block_size: int) -> List[EntropyBlock]:
     blocks: List[EntropyBlock] = []
     for offset in range(0, len(data), block_size):
         chunk = data[offset:offset + block_size]
+        size = len(chunk)
         value = round(shannon_entropy(chunk), 4)
-        partial = len(chunk) < block_size
+        partial = size < block_size
         blocks.append(
             {
                 "offset": offset,
-                "size": len(chunk),
+                "size": size,
                 "entropy": value,
-                "class": entropy_class(value, block_size),
+                "class": entropy_class(value, size),
                 "partial": partial,
             }
         )
@@ -1783,14 +1872,17 @@ def entropy_summary(
     requested_block_size: Optional[int] = None,
 ) -> EntropySummary:
     complete = [block for block in blocks if not block["partial"]]
-    threshold = entropy_high_threshold(block_size)
     stats_blocks = complete or [block for block in blocks if block["partial"]]
     partial_included = not complete and bool(stats_blocks)
     if stats_blocks:
         values = [block["entropy"] for block in stats_blocks]
         max_value = max(values)
         max_block = stats_blocks[values.index(max_value)]
-        high_count = sum(1 for value in values if value >= threshold)
+        high_count = sum(
+            1
+            for block in stats_blocks
+            if block["entropy"] >= entropy_high_threshold(block["size"])
+        )
         mean = round(sum(values) / len(values), 4)
         max_offset = max_block["offset"]
         high_pct = round(100.0 * high_count / len(values), 2)
@@ -1900,25 +1992,32 @@ def render_map(
     max_rows: int = DEFAULT_MAP_ROWS,
 ) -> List[str]:
     complete = [block for block in blocks if not block["partial"]]
-    if not complete:
+    map_blocks = complete or [block for block in blocks if block["partial"]]
+    if not map_blocks:
         return []
     max_rows = max(1, max_rows)
-    rows = min((len(complete) + width - 1) // width, max_rows)
+    rows = min((len(map_blocks) + width - 1) // width, max_rows)
     capacity = rows * width
-    values: List[Tuple[int, float]] = []
-    if len(complete) > capacity:
-        per_cell = (len(complete) + capacity - 1) // capacity
-        for index in range(0, len(complete), per_cell):
-            group = complete[index:index + per_cell]
+    values: List[Tuple[int, float, int]] = []
+    if len(map_blocks) > capacity:
+        per_cell = (len(map_blocks) + capacity - 1) // capacity
+        for index in range(0, len(map_blocks), per_cell):
+            group = map_blocks[index:index + per_cell]
             best = max(group, key=lambda block: block["entropy"])
-            values.append((group[0]["offset"], best["entropy"]))
+            values.append(
+                (group[0]["offset"], best["entropy"], group[0]["size"] or block_size)
+            )
     else:
-        values = [(block["offset"], block["entropy"]) for block in complete]
+        values = [
+            (block["offset"], block["entropy"], block["size"] or block_size)
+            for block in map_blocks
+        ]
     lines: List[str] = []
     for row_start in range(0, len(values), width):
         chunk = values[row_start:row_start + width]
         chars = "".join(
-            _colored_map_char(value, block_size, color) for _offset, value in chunk
+            _colored_map_char(value, cell_size, color)
+            for _offset, value, cell_size in chunk
         )
         lines.append(
             "  %s  %s" % (paint("0x%08x" % chunk[0][0], "2", color), chars)
@@ -2018,8 +2117,11 @@ def _render_entropy(
                 )
             )
     complete = [block for block in entropy["blocks"] if not block["partial"]]
-    if complete:
-        natural_rows = (len(complete) + map_width - 1) // map_width
+    map_blocks = complete or [
+        block for block in entropy["blocks"] if block["partial"]
+    ]
+    if map_blocks:
+        natural_rows = (len(map_blocks) + map_width - 1) // map_width
         if natural_rows > map_rows:
             lines.append(
                 paint(
@@ -2038,7 +2140,9 @@ def _render_entropy(
                 )
             )
         lines.extend(
-            render_map(complete, map_width, entropy["block_size"], color, map_rows)
+            render_map(
+                entropy["blocks"], map_width, entropy["block_size"], color, map_rows
+            )
         )
     return lines
 
@@ -2320,9 +2424,11 @@ def _write_temp_file(path: str, content: str) -> Tuple[Optional[str], Optional[s
         fd, temp_path = tempfile.mkstemp(
             prefix=".fwstrings-", suffix=".tmp", dir=directory
         )
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        with os.fdopen(
+            fd, "w", encoding="utf-8", errors="backslashreplace", newline="\n"
+        ) as handle:
             handle.write(content)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         if temp_path is not None:
             try:
                 os.unlink(temp_path)
@@ -2359,7 +2465,7 @@ def _stage_outputs(
             if error is not None:
                 return error
     if args.json:
-        content = json.dumps(report, indent=2, ensure_ascii=args.json == "-") + "\n"
+        content = json.dumps(report, indent=2, ensure_ascii=True) + "\n"
         if args.json == "-":
             stdout_parts.append(content)
         else:
@@ -2437,7 +2543,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and "NO_COLOR" not in os.environ
         and enable_ansi()
     )
-    error = _write_outputs(args, report)
+    try:
+        error = _write_outputs(args, report)
+    except (OSError, UnicodeError) as exc:
+        return _fail(str(exc))
     if error is not None:
         return _fail(error)
     if not args.quiet and json_path != "-" and txt_path != "-":
