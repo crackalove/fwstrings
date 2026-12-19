@@ -1,19 +1,28 @@
 import bz2
+import gzip
 import io
 import json
+import lzma
 import math
 import os
 import random
+import re
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tracemalloc
 import unittest
 import zipfile
 import zlib
 from argparse import Namespace
 from pathlib import Path
+
+try:
+    import sqlite3
+except ImportError:  # pragma: no cover - minimal Python builds without sqlite3
+    sqlite3 = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -109,6 +118,66 @@ def make_cortex_m(sp=0x20005000, reset=0x080001C1, handlers=()):
     return struct.pack("<16I", *words[:16]) + b"\x00" * 64
 
 
+def make_squashfs(endian="<", *, major=4, block_size=4096, block_log=12):
+    header = bytearray(96)
+    header[0:4] = b"hsqs" if endian == "<" else b"sqsh"
+    struct.pack_into(endian + "I", header, 12, block_size)
+    struct.pack_into(endian + "H", header, 22, block_log)
+    struct.pack_into(endian + "H", header, 28, major)
+    return bytes(header)
+
+
+def make_cramfs():
+    header = bytearray(32)
+    header[0:4] = b"\x45\x3d\xcd\x28"
+    header[16:32] = b"Compressed ROMFS"
+    return bytes(header)
+
+
+def make_ubi(version=1):
+    return b"UBI#" + bytes([version]) + b"\x00" * 59
+
+
+def make_android(page_size=2048):
+    header = bytearray(64)
+    header[0:8] = b"ANDROID!"
+    struct.pack_into("<I", header, 36, page_size)
+    return bytes(header)
+
+
+def make_trx(version=1, *, length=32):
+    header = bytearray(max(length, 16))
+    header[0:4] = b"HDR0"
+    struct.pack_into("<I", header, 12, version << 16)
+    return bytes(header)
+
+
+def make_png():
+    header = bytearray(33)
+    header[0:8] = b"\x89PNG\r\n\x1a\n"
+    struct.pack_into(">I", header, 8, 13)
+    header[12:16] = b"IHDR"
+    return bytes(header)
+
+
+def make_sqlite(page_size=4096):
+    header = bytearray(64)
+    header[0:16] = b"SQLite format 3\x00"
+    struct.pack_into(">H", header, 16, page_size)
+    return bytes(header)
+
+
+def make_zstd_frame():
+    return b"\x28\xb5\x2f\xfd\x20\x04\x21\x00\x00"
+
+
+def make_gzip_with_fname(payload, filename=b"firmware.bin"):
+    compressed = gzip.compress(payload, mtime=0)
+    header = bytearray(compressed[:10])
+    header[3] |= 0x08  # FNAME
+    return bytes(header) + filename + b"\x00" + compressed[10:]
+
+
 def make_args(**overrides):
     values = {
         "min_len": 4,
@@ -116,6 +185,7 @@ def make_args(**overrides):
         "unique": False,
         "block_size": 64,
         "map_width": 72,
+        "map_rows": 40,
         "strings_limit": 40,
         "utf16_any_offset": False,
         "encodings": "ascii,utf16le",
@@ -553,7 +623,31 @@ class ArchHeuristicTests(unittest.TestCase):
         arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
         self.assertIsNone(arch["best"])
         self.assertEqual(arch["candidates"][0]["name"], "MIPS (big-endian)")
-        self.assertEqual(arch["candidates"][0]["score"], 3)
+        self.assertEqual(arch["candidates"][0]["score"], 2)
+
+    def test_single_nonstructural_x86_rule_is_capped_and_not_best(self):
+        data = b"\x55\x8b\xec" + b"\x00" * 200
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNone(arch["best"])
+        candidate = next(
+            item for item in arch["candidates"] if item["name"] == "x86 / x86-64"
+        )
+        self.assertEqual(candidate["score"], 2)
+
+    def test_structural_vector_table_survives_multi_window(self):
+        data = make_cortex_m() + b"\x90" * 8192
+        arch = fwstrings.detect_arch(data, fwstrings.detect_format(data))
+        self.assertIsNotNone(arch["best"])
+        self.assertEqual(arch["best"]["name"], "ARM Cortex-M")
+
+    def test_multiple_windows_find_code_beyond_first_window(self):
+        prologue = b"\x55\x48\x89\xe5\x48\x83\xec\x20"
+        data = bytearray(b"\x90" * (16 * 4096))
+        for offset in (4 * 4096, 12 * 4096):
+            data[offset:offset + 16 * len(prologue)] = prologue * 16
+        arch = fwstrings.detect_arch(bytes(data), fwstrings.detect_format(bytes(data)))
+        self.assertIsNotNone(arch["best"])
+        self.assertEqual(arch["best"]["name"], "x86 / x86-64")
 
     def test_riscv_prologue(self):
         data = struct.pack("<III", 0xFF010113, 0x00112023, 0x00008067)
@@ -629,6 +723,33 @@ class StringTests(unittest.TestCase):
                     [(hit["offset"], hit["text"]) for hit in hits],
                     [(4, "hello")],
                 )
+
+    def test_utf16le_long_run_is_stitched(self):
+        for text in ("A" * 1026, "B" * 5000):
+            with self.subTest(length=len(text)):
+                hits = fwstrings.extract_strings(
+                    text.encode("utf-16le"), 4, ["utf16le"], 100
+                )["utf16le"]
+                self.assertEqual(
+                    [(hit["offset"], hit["text"]) for hit in hits],
+                    [(0, text)],
+                )
+        be_hits = fwstrings.extract_strings(
+            ("C" * 1026).encode("utf-16be"), 4, ["utf16be"], 100
+        )["utf16be"]
+        self.assertEqual(be_hits, [{"offset": 0, "text": "C" * 1026}])
+
+    def test_utf16_pattern_stack_memory_is_bounded(self):
+        pattern = re.compile(fwstrings._string_pattern("utf16le", 4))
+        data = "A".encode("utf-16le") * 65536
+        tracemalloc.start()
+        try:
+            match = pattern.search(data)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIsNotNone(match)
+        self.assertLess(peak, 1024 * 1024)
 
     def test_utf16le_realign_min_len_boundary(self):
         data = b"ABCD\x00" + "hi".encode("utf-16le")
@@ -803,6 +924,61 @@ class EntropyTests(unittest.TestCase):
             fwstrings.effective_block_size(16 * 1024 * 1024, 4096), 4096
         )
 
+    def test_small_file_uses_partial_block_statistics(self):
+        data = random.Random(7).randbytes(3000)
+        blocks = fwstrings.entropy_blocks(data, 4096)
+        self.assertEqual(len(blocks), 1)
+        self.assertTrue(blocks[0]["partial"])
+        summary = fwstrings.entropy_summary(blocks, 4096, 4096)
+        self.assertEqual(summary["complete_blocks"], 0)
+        self.assertEqual(summary["partial_blocks"], 1)
+        self.assertTrue(summary["partial_included"])
+        self.assertGreater(summary["mean"], 7.5)
+        self.assertGreater(summary["max"], 7.5)
+        self.assertEqual(summary["high_pct"], 100.0)
+        self.assertEqual(summary["max_offset"], 0)
+
+        args = make_args(block_size=4096)
+        report = fwstrings.build_report("small.bin", data, args, ["ascii"])
+        self.assertTrue(report["entropy"]["partial_included"])
+        rendered = fwstrings.render_report(report, args, color=False)
+        self.assertIn("statistics use the partial block", rendered)
+
+    def test_empty_file_has_no_partial_statistics(self):
+        summary = fwstrings.entropy_summary([], 4096, 4096)
+        self.assertFalse(summary["partial_included"])
+        self.assertEqual(summary["mean"], 0.0)
+
+    def test_map_downsampling_covers_tail(self):
+        blocks = []
+        for index in range(10000):
+            value = 8.0 if index == 9999 else 0.0
+            blocks.append(
+                {
+                    "offset": index * 4096,
+                    "size": 4096,
+                    "entropy": value,
+                    "class": "high" if value else "sparse",
+                    "partial": False,
+                }
+            )
+        lines = fwstrings.render_map(blocks, 72, 4096, False, 40)
+        self.assertLessEqual(len(lines), 40)
+        self.assertIn("0x00000000", lines[0])
+        self.assertIn("@", lines[-1])
+
+        args = make_args(block_size=16, map_rows=3)
+        data = bytes(range(256)) * 256
+        report = fwstrings.build_report("map.bin", data, args, ["ascii"])
+        rendered = fwstrings.render_report(report, args, color=False)
+        self.assertIn("map downsampled to at most 3 rows", rendered)
+        map_lines = [
+            line
+            for line in rendered.splitlines()
+            if re.match(r"^  0x[0-9a-f]{8}  [@#+. ]+$", line)
+        ]
+        self.assertLessEqual(len(map_lines), 3)
+
     def test_block_size_adjustment_is_reported(self):
         data = b"\x00" * (fwstrings.MAX_ENTROPY_BLOCKS * 16 + 1)
         args = make_args(block_size=16)
@@ -954,18 +1130,104 @@ class CarveTests(unittest.TestCase):
             fwstrings.carve_signatures(b"\x00" * 77 + zip_data),
         )
         samples = (
-            (b"hsqs", "squashfs", "squashfs (LE)"),
-            (b"sqsh", "squashfs", "squashfs (BE)"),
-            (b"\x45\x3d\xcd\x28", "cramfs", "cramfs"),
-            (b"UBI#", "ubi", "UBI"),
-            (b"ANDROID!", "android-boot", "Android boot image"),
+            (make_squashfs("<"), "squashfs", "squashfs (LE)"),
+            (make_squashfs(">"), "squashfs", "squashfs (BE)"),
+            (make_cramfs(), "cramfs", "cramfs"),
+            (make_ubi(), "ubi", "UBI"),
+            (make_android(), "android-boot", "Android boot image"),
+            (make_png(), "png", "PNG"),
+            (make_sqlite(), "sqlite", "SQLite database"),
+            (make_trx(), "trx", "TRX firmware"),
+            (make_zstd_frame(), "zstd", "zstd"),
         )
-        for magic, kind, carve_name in samples:
+        for data, kind, carve_name in samples:
             with self.subTest(kind=kind):
-                data = magic + b"\x00" * 64
-                self.assertEqual(fwstrings.detect_format(data).kind, kind)
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, kind)
+                self.assertEqual(fmt.status, "ok")
                 hits = fwstrings.carve_signatures(b"\x00" * 33 + data)
                 self.assertIn({"offset": 33, "type": carve_name}, hits)
+
+    def test_plain_text_magics_are_not_carved_or_detected(self):
+        blob = (
+            b"notes about HDR0 sqsh hsqs UBI# ANDROID! CD001 %PDF- PK\x03\x04 "
+            b"\x1f\x8b\x08 \xfd7zXZ\x00 \x28\xb5\x2f\xfd \x04\x22\x4d\x18 "
+            b"\x89PNG\r\n\x1a\n 7z\xbc\xaf\x27\x1c Rar!\x1a\x07 "
+            b"\x45\x3d\xcd\x28 \x27\x05\x19\x56 \xd0\x0d\xfe\xed BZh"
+        )
+        self.assertEqual(fwstrings.carve_signatures(blob), [])
+        for fake in (
+            b"sqsh://host/path",
+            b"hsqs://host/path",
+            b"HDR0" + b"X" * 32,
+            b"CD001 plain text volume",
+            b"UBI#firmware",
+            b"ANDROID! text",
+        ):
+            with self.subTest(fake=fake[:8]):
+                self.assertEqual(fwstrings.detect_format(fake).kind, "raw")
+
+    def test_gzip_with_fname_is_detected_and_carved(self):
+        for name in (b"firmware.bin\x00", b"vmlinux\x00", b"a.bin\x00"):
+            with self.subTest(name=name):
+                data = make_gzip_with_fname(b"hello gzip firmware " * 50, name)
+                fmt = fwstrings.detect_format(data)
+                self.assertEqual(fmt.kind, "gzip")
+                self.assertEqual(fmt.status, "ok")
+                hits = fwstrings.carve_signatures(b"\x00" * 64 + data)
+                self.assertIn({"offset": 64, "type": "gzip"}, hits)
+
+    def test_xz_sqlite_and_tar_containers_still_detected(self):
+        xz_data = lzma.compress(b"hello xz firmware " * 20)
+        self.assertEqual(fwstrings.detect_format(xz_data).kind, "xz")
+        self.assertEqual(fwstrings.detect_format(xz_data).status, "ok")
+        self.assertIn(
+            {"offset": 41, "type": "xz"},
+            fwstrings.carve_signatures(b"\x00" * 41 + xz_data),
+        )
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            payload = b"hello tar world\n"
+            info = tarfile.TarInfo("hello.txt")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        tar_data = buffer.getvalue()
+        self.assertEqual(fwstrings.detect_format(tar_data).kind, "tar")
+        self.assertIn(
+            {"offset": 41, "type": "tar"},
+            fwstrings.carve_signatures(b"\x00" * 41 + tar_data),
+        )
+        if sqlite3 is not None:
+            with tempfile.TemporaryDirectory() as temp:
+                db_path = Path(temp) / "sample.db"
+                connection = sqlite3.connect(str(db_path))
+                try:
+                    connection.execute("CREATE TABLE t (x TEXT)")
+                    connection.execute("INSERT INTO t VALUES ('hello')")
+                    connection.commit()
+                finally:
+                    connection.close()
+                db_data = db_path.read_bytes()
+            self.assertEqual(fwstrings.detect_format(db_data).kind, "sqlite")
+            self.assertEqual(fwstrings.detect_format(db_data).status, "ok")
+            self.assertIn(
+                {"offset": 41, "type": "SQLite database"},
+                fwstrings.carve_signatures(b"\x00" * 41 + db_data),
+            )
+
+    def test_carving_limit_reports_truncation(self):
+        header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00"
+        data = b"\x00" * 16 + header * 9
+        hits, truncated = fwstrings.carve_signatures_detailed(data)
+        self.assertEqual(len([hit for hit in hits if hit["type"] == "gzip"]), 8)
+        self.assertTrue(truncated)
+        args = make_args()
+        report = fwstrings.build_report("many.bin", data, args, ["ascii"])
+        self.assertTrue(report["embedded_truncated"])
+        rendered = fwstrings.render_report(report, args, color=False)
+        self.assertIn("Embedded signatures (8, truncated)", rendered)
+        self.assertIn("per-type carve limit reached", rendered)
+        self.assertTrue(fwstrings.carve_signatures(b"\x00" * 16 + header))
 
     def test_failed_uimage_or_dtb_validation_is_not_carved(self):
         bad_uimage = make_uimage(bad_hcrc=True)
@@ -1002,6 +1264,8 @@ class ReportTests(unittest.TestCase):
         self.assertIs(decoded["truncated"], False)
         self.assertIn("entropy", decoded)
         self.assertIn("embedded", decoded)
+        self.assertIs(decoded["embedded_truncated"], False)
+        self.assertIn("partial_included", decoded["entropy"])
 
     def test_empty_file(self):
         args = make_args()
@@ -1187,6 +1451,61 @@ class CliTests(unittest.TestCase):
             self.assertIs(report["truncated"], False)
             self.assertEqual(report["strings"]["ascii"][0]["text"], "hello firmware")
             self.assertIn("partial", report["entropy"]["blocks"][0])
+
+    def test_partial_outputs_are_not_left_on_write_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            sample = folder / "sample.bin"
+            sample.write_bytes(b"hello firmware\x00")
+            txt_path = folder / "strings.txt"
+            txt_path.write_text("keep me\n", encoding="utf-8")
+            bad_json = folder / "missing" / "report.json"
+            result = run_cli(
+                sample,
+                "--txt",
+                str(txt_path),
+                "--json",
+                str(bad_json),
+                "--quiet",
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(txt_path.read_text(encoding="utf-8"), "keep me\n")
+            leftovers = list(folder.glob(".fwstrings-*.tmp"))
+            self.assertEqual(leftovers, [])
+
+            fresh_txt = folder / "fresh.txt"
+            result = run_cli(
+                sample,
+                "--txt",
+                str(fresh_txt),
+                "--json",
+                str(bad_json),
+                "--quiet",
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(fresh_txt.exists())
+            self.assertEqual(list(folder.glob(".fwstrings-*.tmp")), [])
+
+    def test_map_rows_cli_aggregates_full_image(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample.bin"
+            sample.write_bytes(bytes(range(256)) * 256)
+            result = run_cli(
+                sample,
+                "--block-size",
+                "16",
+                "--map-rows",
+                "3",
+                "--no-color",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("map downsampled to at most 3 rows", result.stdout)
+            map_lines = [
+                line
+                for line in result.stdout.splitlines()
+                if re.match(r"^  0x[0-9a-f]{8}  [@#+. ]+$", line)
+            ]
+            self.assertLessEqual(len(map_lines), 3)
 
     def test_unicode_path_survives_ascii_stdio_setting(self):
         with tempfile.TemporaryDirectory() as temp:

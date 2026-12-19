@@ -26,10 +26,11 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import zlib
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, TypedDict
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TypedDict
 
 VERSION = "1.1.0"
 
@@ -41,10 +42,13 @@ MAX_ENTROPY_BLOCKS = 65536
 DEFAULT_MAX_STRINGS = 5000
 DEFAULT_STRINGS_LIMIT = 40
 DEFAULT_MAP_WIDTH = 72
+DEFAULT_MAP_ROWS = 40
+MAX_MAP_ROWS = 200
 DEFAULT_CARVE_LIMIT = 8
-MAX_MAP_ROWS = 40
 MAX_FAT_ARCH = 30
 TAR_MAGIC_OFFSET = 257
+ARCH_WINDOWS = 16
+UTF16_RUN_LIMIT = 1024
 
 ENCODINGS = ("ascii", "utf16le", "utf16be")
 DEFAULT_ENCODINGS = ("ascii", "utf16le")
@@ -111,6 +115,7 @@ class EntropySummary(TypedDict):
     block_size_adjusted: bool
     complete_blocks: int
     partial_blocks: int
+    partial_included: bool
 
 
 class Report(TypedDict):
@@ -126,6 +131,7 @@ class Report(TypedDict):
     truncated: bool
     entropy: EntropySummary
     embedded: List[EmbeddedHit]
+    embedded_truncated: bool
 
 
 # ---------------------------------------------------------------------------
@@ -476,13 +482,93 @@ def _validate_gzip(data: bytes, pos: int) -> Optional[SignatureMatch]:
         return None
     if pos + 4 > len(data):
         return SignatureMatch("truncated", "gzip header truncated")
-    if data[pos + 3] & 0xE0:
+    flags = data[pos + 3]
+    if flags & 0xE0:
+        return None
+    if pos + 10 > len(data):
+        return SignatureMatch("truncated", "gzip fixed header truncated")
+    # XFL is 0, 2 or 4; OS is a known OS id (0..13) or 255 (unknown).
+    if data[pos + 8] not in (0, 2, 4):
+        return None
+    if data[pos + 9] > 13 and data[pos + 9] != 255:
         return None
     if pos + 11 > len(data):
         return SignatureMatch("truncated", "gzip deflate stream missing")
-    if (data[pos + 10] >> 1) & 0x03 == 3:
+    # With optional fields (FEXTRA/FNAME/FCOMMENT/FHCRC) byte 10 is not the
+    # deflate header, so BTYPE can only be checked for fixed 10-byte headers.
+    if flags & 0x1E == 0 and (data[pos + 10] >> 1) & 0x03 == 3:
         return None
     return SignatureMatch("ok")
+
+
+def _validate_xz(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 6] != b"\xfd7zXZ\x00":
+        return None
+    if pos + 12 > len(data):
+        return SignatureMatch("truncated", "xz stream header truncated")
+    flags = data[pos + 6:pos + 8]
+    if flags[0] != 0 or flags[1] & 0xF0 or (flags[1] & 0x0F) not in (0, 1, 4, 10):
+        return None
+    stored_crc = struct.unpack_from("<I", data, pos + 8)[0]
+    if (zlib.crc32(flags) & 0xFFFFFFFF) != stored_crc:
+        return None
+    return SignatureMatch("ok", "stream header CRC ok")
+
+
+def _zstd_dict_id_size(flag: int) -> int:
+    return (0, 1, 2, 4)[flag]
+
+
+def _zstd_header_prefix(
+    data: bytes, pos: int, desc: int
+) -> Optional[int]:
+    if desc & 0x18:
+        return None
+    idx = pos + 5
+    single_segment = bool(desc & 0x20)
+    if not single_segment:
+        if idx >= len(data) or data[idx] >> 3 > 21:
+            return None
+        idx += 1
+    fcs_flag = desc >> 6
+    if single_segment:
+        fcs_size = (1, 2, 4, 8)[fcs_flag]
+    else:
+        fcs_size = (0, 2, 4, 8)[fcs_flag]
+    return idx + _zstd_dict_id_size(desc & 0x03) + fcs_size
+
+
+def _validate_zstd(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 4] != b"\x28\xb5\x2f\xfd":
+        return None
+    if pos + 5 > len(data):
+        return SignatureMatch("truncated", "zstd frame header truncated")
+    desc = data[pos + 4]
+    block_pos = _zstd_header_prefix(data, pos, desc)
+    if block_pos is None:
+        return None
+    if block_pos + 3 > len(data):
+        return SignatureMatch("truncated", "zstd block header truncated")
+    block_header = int.from_bytes(data[block_pos:block_pos + 3], "little")
+    if (block_header >> 1) & 0x03 == 3:
+        return None
+    if block_header >> 3 > 128 * 1024:
+        return None
+    return SignatureMatch("ok", "frame header valid")
+
+
+def _validate_lz4(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 4] != b"\x04\x22\x4d\x18":
+        return None
+    if pos + 6 > len(data):
+        return SignatureMatch("truncated", "LZ4 frame descriptor truncated")
+    flg = data[pos + 4]
+    bd = data[pos + 5]
+    if (flg >> 6) != 1 or flg & 0x02:
+        return None
+    if bd & 0x8F or (bd >> 4) not in (4, 5, 6, 7):
+        return None
+    return SignatureMatch("ok", "frame descriptor valid")
 
 
 def _validate_bzip2(data: bytes, pos: int) -> Optional[SignatureMatch]:
@@ -519,6 +605,146 @@ def _validate_zip(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if version < 10 or version > 63:
         return None
     return SignatureMatch("ok")
+
+
+def _validate_7z(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 6] != b"7z\xbc\xaf\x27\x1c":
+        return None
+    if pos + 8 > len(data):
+        return SignatureMatch("truncated", "7-Zip signature header truncated")
+    if data[pos + 6] != 0 or data[pos + 7] > 9:
+        return None
+    return SignatureMatch("ok", "7z version 0.%d" % data[pos + 7])
+
+
+def _validate_rar(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 6] != b"Rar!\x1a\x07":
+        return None
+    if pos + 7 > len(data):
+        return SignatureMatch("truncated", "RAR marker truncated")
+    marker = data[pos + 6]
+    if marker == 0:
+        return SignatureMatch("ok", "RAR4 marker")
+    if marker != 1:
+        return None
+    if pos + 8 > len(data):
+        return SignatureMatch("truncated", "RAR5 marker truncated")
+    if data[pos + 7] != 0:
+        return None
+    return SignatureMatch("ok", "RAR5 marker")
+
+
+def _validate_png(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    if pos + 16 > len(data):
+        return SignatureMatch("truncated", "PNG IHDR chunk truncated")
+    length = struct.unpack_from(">I", data, pos + 8)[0]
+    if length != 13 or data[pos + 12:pos + 16] != b"IHDR":
+        return None
+    return SignatureMatch("ok", "IHDR chunk present")
+
+
+def _validate_pdf(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 5] != b"%PDF-":
+        return None
+    if pos + 7 > len(data):
+        return SignatureMatch("truncated", "PDF version truncated")
+    if data[pos + 5:pos + 7] not in (b"1.", b"2."):
+        return None
+    return SignatureMatch("ok", "PDF version %s" % data[pos + 5:pos + 7].decode("ascii"))
+
+
+def _validate_sqlite(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 16] != b"SQLite format 3\x00":
+        return None
+    if pos + 18 > len(data):
+        return SignatureMatch("truncated", "SQLite header truncated")
+    raw = struct.unpack_from(">H", data, pos + 16)[0]
+    page_size = 65536 if raw == 1 else raw
+    if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
+        return None
+    return SignatureMatch("ok", "page size %d" % page_size)
+
+
+def _validate_squashfs(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    magic = data[pos:pos + 4]
+    if magic == b"hsqs":
+        endian = "<"
+    elif magic == b"sqsh":
+        endian = ">"
+    else:
+        return None
+    if pos + 32 > len(data):
+        return None
+    block_size = struct.unpack_from(endian + "I", data, pos + 12)[0]
+    block_log = struct.unpack_from(endian + "H", data, pos + 22)[0]
+    major = struct.unpack_from(endian + "H", data, pos + 28)[0]
+    if major != 4 or block_log > 32 or block_size != 1 << block_log:
+        return None
+    return SignatureMatch("ok", "SquashFS 4, block size %d" % block_size)
+
+
+def _validate_cramfs(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 4] != b"\x45\x3d\xcd\x28":
+        return None
+    if pos + 32 > len(data):
+        return SignatureMatch("truncated", "CramFS superblock truncated")
+    if data[pos + 16:pos + 32] != b"Compressed ROMFS":
+        return None
+    return SignatureMatch("ok", "CramFS signature present")
+
+
+def _validate_ubi(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 4] != b"UBI#":
+        return None
+    if pos + 5 > len(data):
+        return SignatureMatch("truncated", "UBI EC header truncated")
+    if data[pos + 4] != 1:
+        return None
+    return SignatureMatch("ok", "UBI EC version 1")
+
+
+def _validate_android(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 8] != b"ANDROID!":
+        return None
+    if pos + 40 > len(data):
+        return None
+    page_size = struct.unpack_from("<I", data, pos + 36)[0]
+    if (
+        2048 <= page_size <= 131072
+        and page_size & (page_size - 1) == 0
+    ):
+        return SignatureMatch("ok", "page size %d" % page_size)
+    if pos + 44 <= len(data):
+        header_version = struct.unpack_from("<I", data, pos + 40)[0]
+        if header_version in (3, 4):
+            return SignatureMatch("ok", "header version %d" % header_version)
+    return None
+
+
+def _validate_trx(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 4] != b"HDR0":
+        return None
+    if pos + 16 > len(data):
+        return None
+    flag_version = struct.unpack_from("<I", data, pos + 12)[0]
+    version = flag_version >> 16
+    if flag_version in (1, 2):
+        version = flag_version
+    if version not in (1, 2):
+        return None
+    return SignatureMatch("ok", "TRX version %d" % version)
+
+
+def _validate_iso9660(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if data[pos:pos + 5] != b"CD001":
+        return None
+    if pos < 1 or pos + 6 > len(data):
+        return SignatureMatch("truncated", "ISO 9660 volume descriptor truncated")
+    if data[pos - 1] != 1 or data[pos + 5] != 1:
+        return None
+    return SignatureMatch("ok", "primary volume descriptor")
 
 
 def _validate_tar(data: bytes, pos: int) -> Optional[SignatureMatch]:
@@ -622,25 +848,31 @@ class Signature:
 # detect_format() and carve_signatures().
 SIGNATURES: Tuple[Signature, ...] = (
     Signature(b"\x1f\x8b\x08", "gzip", "gzip compressed data", "gzip", validate=_validate_gzip),
-    Signature(b"\xfd7zXZ\x00", "xz", "XZ compressed data", "xz"),
-    Signature(b"\x28\xb5\x2f\xfd", "zstd", "Zstandard compressed data", "zstd"),
-    Signature(b"\x04\x22\x4d\x18", "lz4", "LZ4 frame", "lz4"),
+    Signature(b"\xfd7zXZ\x00", "xz", "XZ compressed data", "xz", validate=_validate_xz),
+    Signature(b"\x28\xb5\x2f\xfd", "zstd", "Zstandard compressed data", "zstd", validate=_validate_zstd),
+    Signature(b"\x04\x22\x4d\x18", "lz4", "LZ4 frame", "lz4", validate=_validate_lz4),
     Signature(b"PK\x03\x04", "zip", "ZIP archive", "ZIP", validate=_validate_zip),
-    Signature(b"7z\xbc\xaf\x27\x1c", "7z", "7-Zip archive", "7-Zip"),
-    Signature(b"Rar!\x1a\x07", "rar", "RAR archive", "RAR"),
-    Signature(b"\x89PNG\r\n\x1a\n", "png", "PNG image", "PNG"),
+    Signature(b"7z\xbc\xaf\x27\x1c", "7z", "7-Zip archive", "7-Zip", validate=_validate_7z),
+    Signature(b"Rar!\x1a\x07", "rar", "RAR archive", "RAR", validate=_validate_rar),
+    Signature(b"\x89PNG\r\n\x1a\n", "png", "PNG image", "PNG", validate=_validate_png),
     Signature(b"\xff\xd8\xff", "jpeg", "JPEG image", "JPEG", validate=_validate_jpeg),
-    Signature(b"%PDF-", "pdf", "PDF document", "PDF"),
-    Signature(b"SQLite format 3\x00", "sqlite", "SQLite database", "SQLite database"),
+    Signature(b"%PDF-", "pdf", "PDF document", "PDF", validate=_validate_pdf),
+    Signature(
+        b"SQLite format 3\x00",
+        "sqlite",
+        "SQLite database",
+        "SQLite database",
+        validate=_validate_sqlite,
+    ),
     Signature(b"BZh", "bzip2", "bzip2 compressed data", "bzip2", validate=_validate_bzip2),
-    Signature(b"hsqs", "squashfs", "SquashFS (little-endian)", "squashfs (LE)"),
-    Signature(b"sqsh", "squashfs", "SquashFS (big-endian)", "squashfs (BE)"),
-    Signature(b"\x45\x3d\xcd\x28", "cramfs", "CramFS (little-endian)", "cramfs"),
-    Signature(b"UBI#", "ubi", "UBI image", "UBI"),
-    Signature(b"ANDROID!", "android-boot", "Android boot image", "Android boot image"),
+    Signature(b"hsqs", "squashfs", "SquashFS (little-endian)", "squashfs (LE)", validate=_validate_squashfs),
+    Signature(b"sqsh", "squashfs", "SquashFS (big-endian)", "squashfs (BE)", validate=_validate_squashfs),
+    Signature(b"\x45\x3d\xcd\x28", "cramfs", "CramFS (little-endian)", "cramfs", validate=_validate_cramfs),
+    Signature(b"UBI#", "ubi", "UBI image", "UBI", validate=_validate_ubi),
+    Signature(b"ANDROID!", "android-boot", "Android boot image", "Android boot image", validate=_validate_android),
     Signature(b"\x27\x05\x19\x56", "uimage", "U-Boot uImage", "uImage", validate=_validate_uimage),
     Signature(b"\xd0\x0d\xfe\xed", "dtb", "Flattened device tree (DTB)", "DTB", validate=_validate_dtb),
-    Signature(b"HDR0", "trx", "TRX firmware", "TRX firmware"),
+    Signature(b"HDR0", "trx", "TRX firmware", "TRX firmware", validate=_validate_trx),
     Signature(
         b"ustar",
         "tar",
@@ -649,7 +881,14 @@ SIGNATURES: Tuple[Signature, ...] = (
         magic_offset=TAR_MAGIC_OFFSET,
         validate=_validate_tar,
     ),
-    Signature(b"CD001", "iso9660", "ISO 9660 image", "ISO 9660", magic_offset=0x8001),
+    Signature(
+        b"CD001",
+        "iso9660",
+        "ISO 9660 image",
+        "ISO 9660",
+        magic_offset=0x8001,
+        validate=_validate_iso9660,
+    ),
 )
 
 
@@ -686,10 +925,12 @@ def detect_format(data: bytes) -> FormatInfo:
     return FormatInfo("raw", "raw binary (no known container header)")
 
 
-def _carve_one(data: bytes, sig: Signature, limit: int) -> List[EmbeddedHit]:
+def _carve_one(
+    data: bytes, sig: Signature, limit: int
+) -> Tuple[List[EmbeddedHit], bool]:
     hits: List[EmbeddedHit] = []
     search_from = 0
-    while len(hits) < limit:
+    while True:
         found = data.find(sig.magic, search_from)
         if found < 0:
             break
@@ -700,15 +941,27 @@ def _carve_one(data: bytes, sig: Signature, limit: int) -> List[EmbeddedHit]:
         match = _signature_match_at(sig, data, found)
         if match is None or match.status != "ok":
             continue
+        if len(hits) >= limit:
+            return hits, True
         hits.append({"offset": container_offset, "type": sig.carve_name})
-    return hits
+    return hits, False
+
+
+def carve_signatures_detailed(
+    data: bytes, limit_per_type: int = DEFAULT_CARVE_LIMIT
+) -> Tuple[List[EmbeddedHit], bool]:
+    hits: List[EmbeddedHit] = []
+    truncated = False
+    for sig in SIGNATURES:
+        found, cut = _carve_one(data, sig, limit_per_type)
+        hits.extend(found)
+        truncated = truncated or cut
+    hits.sort(key=lambda hit: (hit["offset"], hit["type"]))
+    return hits, truncated
 
 
 def carve_signatures(data: bytes, limit_per_type: int = DEFAULT_CARVE_LIMIT) -> List[EmbeddedHit]:
-    hits: List[EmbeddedHit] = []
-    for sig in SIGNATURES:
-        hits.extend(_carve_one(data, sig, limit_per_type))
-    hits.sort(key=lambda hit: (hit["offset"], hit["type"]))
+    hits, _truncated = carve_signatures_detailed(data, limit_per_type)
     return hits
 
 
@@ -743,6 +996,8 @@ class Candidate:
     evidence: List[str] = field(default_factory=list)
     types: Set[str] = field(default_factory=set)
     weak_only: bool = True
+    structural: bool = False
+    windows: int = 0
 
 
 class _CandidateBook:
@@ -757,6 +1012,7 @@ class _CandidateBook:
         evidence: str,
         *,
         weak: bool = False,
+        structural: bool = False,
     ) -> None:
         if points <= 0:
             return
@@ -768,14 +1024,46 @@ class _CandidateBook:
         cand.types.add(type_key)
         if not weak:
             cand.weak_only = False
+        if structural:
+            cand.structural = True
         if evidence not in cand.evidence:
             cand.evidence.append(evidence)
 
-    def finalize(self) -> List[ArchCandidateDict]:
+    def merge(self, other: "_CandidateBook") -> None:
+        for name, source in other._items.items():
+            target = self._items.get(name)
+            if target is None:
+                target = Candidate(
+                    name,
+                    score=source.score,
+                    evidence=list(source.evidence),
+                    types=set(source.types),
+                    weak_only=source.weak_only,
+                    structural=source.structural,
+                    windows=1,
+                )
+                self._items[name] = target
+                continue
+            target.score += source.score
+            target.windows += 1
+            target.weak_only = target.weak_only and source.weak_only
+            target.structural = target.structural or source.structural
+            target.types.update(source.types)
+            for evidence in source.evidence:
+                if evidence not in target.evidence:
+                    target.evidence.append(evidence)
+
+    def finalize(self, min_windows: int = 1) -> List[ArchCandidateDict]:
         out: List[ArchCandidateDict] = []
         for cand in self._items.values():
+            if (
+                cand.windows
+                and cand.windows < min_windows
+                and not cand.structural
+            ):
+                continue
             score = cand.score
-            if cand.weak_only:
+            if cand.weak_only or (len(cand.types) < 2 and not cand.structural):
                 score = min(score, WEAK_ONLY_CAP)
             distinct = len(cand.types)
             if distinct >= 2 and score >= HIGH_SCORE:
@@ -808,6 +1096,7 @@ class WordRule:
     min_hits: int = 1
     weak: bool = False
     scope_words: Optional[int] = None
+    structural: bool = False
 
 
 WORD_RULES: Tuple[WordRule, ...] = (
@@ -815,11 +1104,12 @@ WORD_RULES: Tuple[WordRule, ...] = (
     WordRule(
         "ARM", "ARM B/BL (cond=AL)", "<", 0xFF000000,
         (0xEA000000, 0xEB000000), 4,
-        min_hits=4, scope_words=ARM_VECTOR_WORDS,
+        min_hits=4, scope_words=ARM_VECTOR_WORDS, structural=True,
     ),
     WordRule(
         "ARM", "ldr pc,[pc,#imm]", "<", 0xFFFFF000,
         (0xE59FF000,), 2, max_hits=2, scope_words=ARM_VECTOR_WORDS,
+        structural=True,
     ),
     # AArch64 (little-endian; big-endian AArch64 is not scanned).
     WordRule("AArch64", "stp x29,x30,[sp,#-16]!", "<", 0xFFFFFFFF, (0xA9BF7BFD,), 3),
@@ -853,6 +1143,7 @@ class ByteRule:
     bits: Optional[int]
     weak: bool = False
     max_hits: int = 1
+    structural: bool = False
 
 
 X86_RULES: Tuple[ByteRule, ...] = (
@@ -875,14 +1166,65 @@ def _window_words(window: bytes, endian: str, limit: Optional[int]) -> List[int]
     return list(struct.unpack_from(endian + ("I" * count), window, 0))
 
 
-def _code_window(data: bytes) -> bytes:
-    """Skip leading 0x00/0xFF padding, then take ARCH_WINDOW bytes."""
-    start = 0
-    size = len(data)
-    while start < size and data[start] in (0x00, 0xFF):
-        start += 1
-    start &= ~3
-    return data[start:start + ARCH_WINDOW]
+_NON_PADDING = re.compile(rb"[^\x00\xff]")
+_PADDING_CHUNK = 65536
+
+
+def _content_bounds(data: bytes) -> Optional[Tuple[int, int]]:
+    first = _NON_PADDING.search(data)
+    if first is None:
+        return None
+    start = first.start() & ~3
+    end = len(data)
+    while end > start:
+        chunk_start = max(start, end - _PADDING_CHUNK)
+        stripped = data[chunk_start:end].rstrip(b"\x00\xff")
+        if stripped:
+            end = chunk_start + len(stripped)
+            break
+        end = chunk_start
+    # Keep at least one full window so short code followed by zero padding
+    # (vector tables, x86 prologues ending in 0x00) is still inspected.
+    end = max(end, min(len(data), start + ARCH_WINDOW))
+    if end <= start:
+        return None
+    return start, end
+
+
+def _code_windows(data: bytes) -> List[bytes]:
+    """Return up to ARCH_WINDOWS evenly spaced 4 KiB windows over content."""
+    bounds = _content_bounds(data)
+    if bounds is None:
+        return []
+    start, end = bounds
+    if end - start <= ARCH_WINDOW:
+        return [data[start:end]]
+    last_start = (end - ARCH_WINDOW) & ~3
+    if last_start <= start:
+        return [data[start:start + ARCH_WINDOW]]
+    span = last_start - start
+    count = min(ARCH_WINDOWS, span // 4 + 1)
+    starts: List[int] = []
+    for index in range(count):
+        pos = start + index * span // (count - 1)
+        pos = max(start, pos & ~3)
+        if index == count - 1:
+            pos = last_start
+        if not starts or starts[-1] != pos:
+            starts.append(pos)
+    return [data[pos:pos + ARCH_WINDOW] for pos in starts]
+
+
+def _window_book(window: bytes) -> _CandidateBook:
+    book = _CandidateBook()
+    words_le = _window_words(window, "<", None)
+    words_be = _window_words(window, ">", None)
+    _cortex_m_rules(words_le, book)
+    _scan_word_rules(words_le, words_be, book)
+    _mips_rules(words_le, words_be, book)
+    _thumb_rules(window, book)
+    _x86_rules(window, book)
+    return book
 
 
 def _cortex_m_rules(words: List[int], book: _CandidateBook) -> None:
@@ -906,6 +1248,7 @@ def _cortex_m_rules(words: List[int], book: _CandidateBook) -> None:
         2,
         "sp",
         "RAM stack pointer: SP=%s (multiple of 8)" % _hex(sp),
+        structural=True,
     )
     book.add(
         "ARM Cortex-M",
@@ -913,6 +1256,7 @@ def _cortex_m_rules(words: List[int], book: _CandidateBook) -> None:
         "handlers",
         "Thumb reset vector %s, %d/14 zero or nearby odd handler entries"
         % (_hex(reset), good),
+        structural=True,
     )
 
 
@@ -928,7 +1272,14 @@ def _scan_word_rules(
             continue
         counted = min(hits, rule.max_hits)
         evidence = "%s (%d hit%s)" % (rule.label, hits, "" if hits == 1 else "s")
-        book.add(rule.arch, rule.points * counted, rule.label, evidence, weak=rule.weak)
+        book.add(
+            rule.arch,
+            rule.points * counted,
+            rule.label,
+            evidence,
+            weak=rule.weak,
+            structural=rule.structural,
+        )
 
 
 def _mips_scan(words: List[int], endian_label: str, book: _CandidateBook) -> None:
@@ -992,21 +1343,27 @@ def _x86_rules(window: bytes, book: _CandidateBook) -> None:
     for rule, hits in found:
         counted = min(hits, rule.max_hits)
         evidence = "%s (%d hit%s)" % (rule.label, hits, "" if hits == 1 else "s")
-        book.add(name, rule.points * counted, rule.label, evidence, weak=rule.weak)
+        book.add(
+            name,
+            rule.points * counted,
+            rule.label,
+            evidence,
+            weak=rule.weak,
+            structural=rule.structural,
+        )
 
 
 def _arch_heuristics(data: bytes) -> List[ArchCandidateDict]:
     """Return scored architecture candidates for a raw image."""
-    window = _code_window(data)
-    book = _CandidateBook()
-    words_le = _window_words(window, "<", None)
-    words_be = _window_words(window, ">", None)
-    _cortex_m_rules(words_le, book)
-    _scan_word_rules(words_le, words_be, book)
-    _mips_rules(words_le, words_be, book)
-    _thumb_rules(window, book)
-    _x86_rules(window, book)
-    return book.finalize()
+    windows = _code_windows(data)
+    if not windows:
+        return []
+    if len(windows) == 1:
+        return _window_book(windows[0]).finalize()
+    aggregate = _CandidateBook()
+    for window in windows:
+        aggregate.merge(_window_book(window))
+    return aggregate.finalize(min_windows=2)
 
 
 def detect_arch(data: bytes, fmt: FormatInfo) -> ArchDict:
@@ -1049,14 +1406,77 @@ class StringExtraction:
     truncated: Dict[str, bool]
 
 
-def _string_pattern(name: str, min_len: int) -> Tuple[bytes, str]:
+def _string_pattern(name: str, min_len: int) -> bytes:
     if name == "ascii":
-        return rb"[\x20-\x7e]{%d,}" % min_len, "ascii"
+        return rb"[\x20-\x7e]{%d,}" % min_len
+    upper = max(min_len, UTF16_RUN_LIMIT)
     if name == "utf16le":
-        return rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, "utf-16le"
+        return rb"(?:[\x20-\x7e]\x00){%d,%d}" % (min_len, upper)
     if name == "utf16be":
-        return rb"(?:\x00[\x20-\x7e]){%d,}" % min_len, "utf-16be"
+        return rb"(?:\x00[\x20-\x7e]){%d,%d}" % (min_len, upper)
     raise ValueError("unknown encoding: %s" % name)
+
+
+def _utf16_pair_char(data: bytes, name: str, pos: int) -> Optional[str]:
+    if pos + 2 > len(data):
+        return None
+    if name == "utf16le":
+        if data[pos + 1] == 0 and 0x20 <= data[pos] <= 0x7E:
+            return chr(data[pos])
+        return None
+    if data[pos] == 0 and 0x20 <= data[pos + 1] <= 0x7E:
+        return chr(data[pos + 1])
+    return None
+
+
+def _decode_utf16_match(raw: bytes, name: str) -> str:
+    if name == "utf16le":
+        return raw[0::2].decode("ascii")
+    return raw[1::2].decode("ascii")
+
+
+def _extend_utf16_tail(
+    data: bytes, name: str, end: int, parts: List[str]
+) -> int:
+    tail: List[str] = []
+    while end + 2 <= len(data):
+        char = _utf16_pair_char(data, name, end)
+        if char is None:
+            break
+        tail.append(char)
+        end += 2
+    if tail:
+        parts.append("".join(tail))
+    return end
+
+
+def _iter_string_matches(
+    pattern: "re.Pattern[bytes]", data: bytes, name: str, min_len: int
+) -> Iterator[Tuple[int, str]]:
+    if name == "ascii":
+        for match in pattern.finditer(data):
+            yield match.start(), match.group().decode("ascii")
+        return
+    # The UTF-16 pattern has a bounded repetition count to keep regex stack
+    # memory flat; adjacent chunks of a longer run are stitched back together.
+    start = -1
+    end = 0
+    parts: List[str] = []
+    for match in pattern.finditer(data):
+        match_start, match_end = match.span()
+        if start >= 0 and match_start == end:
+            parts.append(_decode_utf16_match(match.group(), name))
+        else:
+            if start >= 0:
+                end = _extend_utf16_tail(data, name, end, parts)
+                yield start, "".join(parts)
+            start = match_start
+            parts = [_decode_utf16_match(match.group(), name)]
+        end = match_end
+    if start < 0:
+        return
+    _extend_utf16_tail(data, name, end, parts)
+    yield start, "".join(parts)
 
 
 def _utf16le_trim(
@@ -1115,7 +1535,6 @@ def _collect_strings(
     data: bytes,
     name: str,
     pattern: "re.Pattern[bytes]",
-    codec: str,
     min_len: int,
     max_strings: int,
     unique: bool,
@@ -1123,9 +1542,9 @@ def _collect_strings(
 ) -> Tuple[List[StringHit], bool]:
     hits: List[StringHit] = []
     seen: Set[str] = set()
-    for match in pattern.finditer(data):
+    for start, text in _iter_string_matches(pattern, data, name, min_len):
         normalized = _normalize_match(
-            data, name, match.start(), match.group().decode(codec), min_len, any_offset
+            data, name, start, text, min_len, any_offset
         )
         if normalized is None:
             continue
@@ -1156,13 +1575,13 @@ def extract_strings_detailed(
     result: Dict[str, List[StringHit]] = {}
     truncated_map: Dict[str, bool] = {}
     for name in encodings:
-        pattern_bytes, codec = _string_pattern(name, min_len)
+        pattern_bytes = _string_pattern(name, min_len)
         try:
             pattern = re.compile(pattern_bytes)
         except (re.error, OverflowError) as exc:
             raise ValueError("invalid string pattern for %s: %s" % (name, exc))
         hits, truncated = _collect_strings(
-            data, name, pattern, codec, min_len, max_strings, unique, any_offset
+            data, name, pattern, min_len, max_strings, unique, any_offset
         )
         result[name] = hits
         truncated_map[name] = truncated
@@ -1311,18 +1730,20 @@ def entropy_summary(
 ) -> EntropySummary:
     complete = [block for block in blocks if not block["partial"]]
     threshold = entropy_high_threshold(block_size)
-    if complete:
-        values = [block["entropy"] for block in complete]
+    stats_blocks = complete or [block for block in blocks if block["partial"]]
+    partial_included = not complete and bool(stats_blocks)
+    if stats_blocks:
+        values = [block["entropy"] for block in stats_blocks]
         max_value = max(values)
-        max_block = complete[values.index(max_value)]
+        max_block = stats_blocks[values.index(max_value)]
         high_count = sum(1 for value in values if value >= threshold)
         mean = round(sum(values) / len(values), 4)
         max_offset = max_block["offset"]
         high_pct = round(100.0 * high_count / len(values), 2)
     else:
-        mean = 0.0
         max_value = 0.0
         max_offset = 0
+        mean = 0.0
         high_pct = 0.0
     requested = block_size if requested_block_size is None else requested_block_size
     return {
@@ -1336,6 +1757,7 @@ def entropy_summary(
         "block_size_adjusted": block_size != requested,
         "complete_blocks": len(complete),
         "partial_blocks": len(blocks) - len(complete),
+        "partial_included": partial_included,
     }
 
 
@@ -1362,6 +1784,7 @@ def build_report(
     block_size = effective_block_size(len(data), requested_block_size)
     blocks = entropy_blocks(data, block_size)
     entropy = entropy_summary(blocks, block_size, requested_block_size)
+    embedded, embedded_truncated = carve_signatures_detailed(data)
 
     return {
         "tool": "fwstrings",
@@ -1375,7 +1798,8 @@ def build_report(
         "strings_truncated": extraction.truncated,
         "truncated": any(extraction.truncated.values()),
         "entropy": entropy,
-        "embedded": carve_signatures(data),
+        "embedded": embedded,
+        "embedded_truncated": embedded_truncated,
     }
 
 
@@ -1415,27 +1839,35 @@ def _colored_map_char(value: float, block_size: int, color: bool) -> str:
 
 
 def render_map(
-    blocks: List[EntropyBlock], width: int, block_size: int, color: bool
+    blocks: List[EntropyBlock],
+    width: int,
+    block_size: int,
+    color: bool,
+    max_rows: int = DEFAULT_MAP_ROWS,
 ) -> List[str]:
     complete = [block for block in blocks if not block["partial"]]
+    if not complete:
+        return []
+    max_rows = max(1, max_rows)
+    rows = min((len(complete) + width - 1) // width, max_rows)
+    capacity = rows * width
+    values: List[Tuple[int, float]] = []
+    if len(complete) > capacity:
+        per_cell = (len(complete) + capacity - 1) // capacity
+        for index in range(0, len(complete), per_cell):
+            group = complete[index:index + per_cell]
+            best = max(group, key=lambda block: block["entropy"])
+            values.append((group[0]["offset"], best["entropy"]))
+    else:
+        values = [(block["offset"], block["entropy"]) for block in complete]
     lines: List[str] = []
-    rows = (len(complete) + width - 1) // width
-    for row in range(min(rows, MAX_MAP_ROWS)):
-        chunk = complete[row * width:(row + 1) * width]
+    for row_start in range(0, len(values), width):
+        chunk = values[row_start:row_start + width]
         chars = "".join(
-            _colored_map_char(block["entropy"], block_size, color) for block in chunk
+            _colored_map_char(value, block_size, color) for _offset, value in chunk
         )
         lines.append(
-            "  %s  %s" % (paint("0x%08x" % chunk[0]["offset"], "2", color), chars)
-        )
-    if rows > MAX_MAP_ROWS:
-        lines.append(
-            "  "
-            + paint(
-                "... %d more row(s), use --json for all blocks" % (rows - MAX_MAP_ROWS),
-                "2",
-                color,
-            )
+            "  %s  %s" % (paint("0x%08x" % chunk[0][0], "2", color), chars)
         )
     return lines
 
@@ -1491,7 +1923,9 @@ def _render_arch(report: Report, color: bool) -> List[str]:
     return lines
 
 
-def _render_entropy(entropy: EntropySummary, map_width: int, color: bool) -> List[str]:
+def _render_entropy(
+    entropy: EntropySummary, map_width: int, map_rows: int, color: bool
+) -> List[str]:
     lines = [
         paint("Entropy   : ", "1", color)
         + "mean %.2f / 8.00, max %.2f @ 0x%08x"
@@ -1513,30 +1947,69 @@ def _render_entropy(entropy: EntropySummary, map_width: int, color: bool) -> Lis
             )
         )
     if entropy["partial_blocks"]:
-        lines.append(
-            paint(
-                "            partial trailing block excluded from statistics",
-                "2",
-                color,
+        if entropy["partial_included"]:
+            lines.append(
+                paint(
+                    "            no complete blocks: statistics use the partial block",
+                    "2",
+                    color,
+                )
             )
-        )
+        else:
+            lines.append(
+                paint(
+                    "            partial trailing block excluded from statistics",
+                    "2",
+                    color,
+                )
+            )
     complete = [block for block in entropy["blocks"] if not block["partial"]]
     if complete:
-        lines.append(
-            paint("  map (@ high, # dense, + mixed, . low, space sparse):", "2", color)
+        natural_rows = (len(complete) + map_width - 1) // map_width
+        if natural_rows > map_rows:
+            lines.append(
+                paint(
+                    "  map downsampled to at most %d rows (each char = max of a "
+                    "block group; full blocks in --json):" % map_rows,
+                    "2",
+                    color,
+                )
+            )
+        else:
+            lines.append(
+                paint(
+                    "  map (@ high, # dense, + mixed, . low, space sparse):",
+                    "2",
+                    color,
+                )
+            )
+        lines.extend(
+            render_map(complete, map_width, entropy["block_size"], color, map_rows)
         )
-        lines.extend(render_map(complete, map_width, entropy["block_size"], color))
     return lines
 
 
-def _render_embedded(embedded: List[EmbeddedHit], color: bool) -> List[str]:
+def _render_embedded(
+    embedded: List[EmbeddedHit], truncated: bool, color: bool
+) -> List[str]:
     if not embedded:
         return [paint("Embedded signatures: none", "1", color)]
-    lines = [paint("Embedded signatures (%d):" % len(embedded), "1", color)]
+    suffix = ", truncated" if truncated else ""
+    lines = [
+        paint("Embedded signatures (%d%s):" % (len(embedded), suffix), "1", color)
+    ]
     for hit in embedded[:20]:
         lines.append("  0x%08x  %s" % (hit["offset"], hit["type"]))
     if len(embedded) > 20:
         lines.append(paint("  ... %d more" % (len(embedded) - 20), "2", color))
+    if truncated:
+        lines.append(
+            paint(
+                "  per-type carve limit reached (embedded_truncated=true in --json)",
+                "2",
+                color,
+            )
+        )
     return lines
 
 
@@ -1584,9 +2057,18 @@ def render_report(report: Report, args: argparse.Namespace, color: bool = True) 
     lines.append("")
     lines.extend(_render_arch(report, color))
     lines.append("")
-    lines.extend(_render_entropy(report["entropy"], int(args.map_width), color))
+    lines.extend(
+        _render_entropy(
+            report["entropy"],
+            int(args.map_width),
+            int(getattr(args, "map_rows", DEFAULT_MAP_ROWS)),
+            color,
+        )
+    )
     lines.append("")
-    lines.extend(_render_embedded(report["embedded"], color))
+    lines.extend(
+        _render_embedded(report["embedded"], report["embedded_truncated"], color)
+    )
     lines.append("")
     lines.extend(_render_strings(report, args, color))
     lines.append("")
@@ -1714,6 +2196,16 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="entropy map characters per row (default: 72)",
     )
     parser.add_argument(
+        "--map-rows",
+        type=_int_validator(1, MAX_MAP_ROWS),
+        default=DEFAULT_MAP_ROWS,
+        metavar="N",
+        help=(
+            "max entropy map rows on the console, 1..%d (default: %d); "
+            "more blocks are aggregated by max entropy" % (MAX_MAP_ROWS, DEFAULT_MAP_ROWS)
+        ),
+    )
+    parser.add_argument(
         "--json",
         metavar="PATH",
         help="write JSON report to PATH ('-' for stdout)",
@@ -1765,37 +2257,87 @@ def _validate_output_paths(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
-def _write_text_file(path: str, content: str) -> Optional[str]:
+def _write_temp_file(path: str, content: str) -> Tuple[Optional[str], Optional[str]]:
+    if os.path.isdir(path):
+        return None, "output path is a directory: %s" % path
+    directory = os.path.dirname(os.path.abspath(path))
+    temp_path: Optional[str] = None
     try:
-        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        fd, temp_path = tempfile.mkstemp(
+            prefix=".fwstrings-", suffix=".tmp", dir=directory
+        )
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
     except OSError as exc:
-        return str(exc)
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        return None, str(exc)
+    return temp_path, None
+
+
+def _queue_output(
+    path: str, content: str, prepared: List[Tuple[str, str]]
+) -> Optional[str]:
+    temp_path, error = _write_temp_file(path, content)
+    if error is not None:
+        return error
+    if temp_path is None:
+        return "failed to prepare output: %s" % path
+    prepared.append((temp_path, path))
+    return None
+
+
+def _stage_outputs(
+    args: argparse.Namespace,
+    report: Report,
+    prepared: List[Tuple[str, str]],
+    stdout_parts: List[str],
+) -> Optional[str]:
+    if args.txt:
+        content = render_txt(report)
+        if args.txt == "-":
+            stdout_parts.append(content)
+        else:
+            error = _queue_output(str(args.txt), content, prepared)
+            if error is not None:
+                return error
+    if args.json:
+        content = json.dumps(report, indent=2, ensure_ascii=args.json == "-") + "\n"
+        if args.json == "-":
+            stdout_parts.append(content)
+        else:
+            error = _queue_output(str(args.json), content, prepared)
+            if error is not None:
+                return error
     return None
 
 
 def _write_outputs(args: argparse.Namespace, report: Report) -> Optional[str]:
-    json_path: Optional[str] = args.json
-    txt_path: Optional[str] = args.txt
-    json_stdout = json_path == "-"
-    txt_stdout = txt_path == "-"
-    if txt_path:
-        content = render_txt(report)
-        if txt_stdout:
-            sys.stdout.write(content)
-        else:
-            error = _write_text_file(str(txt_path), content)
-            if error is not None:
-                return error
-    if json_path:
-        content = json.dumps(report, indent=2, ensure_ascii=json_stdout) + "\n"
-        if json_stdout:
-            sys.stdout.write(content)
-        else:
-            error = _write_text_file(str(json_path), content)
-            if error is not None:
-                return error
-    return None
+    stdout_parts: List[str] = []
+    prepared: List[Tuple[str, str]] = []
+    try:
+        error = _stage_outputs(args, report, prepared, stdout_parts)
+        if error is not None:
+            return error
+        # All files are written next to their targets first, so a failure on
+        # the second output cannot leave the first one partially updated.
+        for temp_path, target in prepared:
+            try:
+                os.replace(temp_path, target)
+            except OSError as exc:
+                return str(exc)
+        for part in stdout_parts:
+            sys.stdout.write(part)
+        return None
+    finally:
+        for temp_path, _target in prepared:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

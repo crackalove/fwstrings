@@ -19,11 +19,11 @@ No radare2, no IDA, no pip dependencies. Python 3.9+ standard library only.
 
 ### What it does
 
-- **Strings** — ASCII, UTF-16LE (default; even file offsets only) and optional UTF-16BE, with file offsets, minimum length (1..65536), deduplication and limits. When `--max-strings` is hit, the truncation is flagged in JSON (`strings_truncated` and top-level `truncated`) and in the console header.
-- **Entropy map** — Shannon entropy per block rendered as an ASCII heat strip (`@` high, `#` dense, `+` mixed, `.` low, space sparse). Thresholds are normalized to the expected entropy of uniform data at the chosen block size; the block size is auto-raised to keep at most 65,536 blocks, and an incomplete trailing block is excluded from `mean`/`max`/`high_pct` (kept in JSON with `"partial": true`).
+- **Strings** — ASCII, UTF-16LE (default; even file offsets only) and optional UTF-16BE, with file offsets, minimum length (1..65536), deduplication and limits. Long UTF-16 runs are extracted intact with bounded regex stack memory. When `--max-strings` is hit, the truncation is flagged in JSON (`strings_truncated` and top-level `truncated`) and in the console header.
+- **Entropy map** — Shannon entropy per block rendered as an ASCII heat strip (`@` high, `#` dense, `+` mixed, `.` low, space sparse). Thresholds are normalized to the expected entropy of uniform data at the chosen block size; the block size is auto-raised to keep at most 65,536 blocks. An incomplete trailing block is excluded from `mean`/`max`/`high_pct` when complete blocks exist (kept in JSON with `"partial": true`); if a file has no complete block, statistics are computed from the partial block and flagged with `partial_included: true` and a console note. The console map always covers the whole image: when the natural map exceeds `--map-rows` (default 40), blocks are grouped and each cell shows the maximum entropy of its group; full per-block data stays in JSON.
 - **Format detection with header validation** — ELF (LE/BE, 32/64-bit), PE (optional-header bounds), Mach-O (thin and fat/universal with architecture list), U-Boot uImage (architecture, payload bounds, header/data CRC), DTB (`totalsize` bounds), SquashFS, CramFS, UBI, Android boot image, gzip/xz/zstd/lz4/bzip2, ZIP/7z/RAR, tar, ISO 9660, PNG/JPEG/PDF/SQLite. Every format carries a `status` of `ok`, `truncated` or `suspect`.
-- **Embedded signature carving** — finds container magics at non-zero offsets from the same shared signature table as detection, with cheap structural validators (gzip flags, bzip2 block magic, JPEG marker, ZIP version, tar magic/version/header checksum, uImage CRC, DTB totalsize, ...).
-- **CPU heuristics for raw images** — ARM Cortex-M vector-table structure, ARM AL-condition branches / `ldr pc`, AArch64 opcodes, MIPS stack frames, x86/x86-64 prologues, PowerPC, RISC-V, each with a score and the evidence used.
+- **Embedded signature carving** — finds container magics at non-zero offsets from the same shared signature table as detection, with cheap structural validators (gzip flags/FNAME, xz stream header CRC, zstd/LZ4 frame headers, bzip2 block magic, JPEG marker, ZIP version, 7z/RAR markers, PNG IHDR, PDF version, SQLite page size, SquashFS major/block size, CramFS signature, UBI version, Android boot page size, TRX version, tar magic/version/header checksum, uImage CRC, DTB totalsize, ISO 9660 primary volume descriptor, ...). When the per-type carve limit is reached, `embedded_truncated` is set in JSON and the console marks the list as truncated.
+- **CPU heuristics for raw images** — ARM Cortex-M vector-table structure, ARM AL-condition branches / `ldr pc`, AArch64 opcodes, MIPS stack frames, x86/x86-64 prologues, PowerPC, RISC-V, each with a score and the evidence used. Up to 16 evenly spaced 4 KiB windows are sampled across non-padding content so code away from the start is not missed.
 - **Machine-readable output** — full JSON report (`--json`) and plain-text string list (`--txt`).
 
 For ELF, PE, Mach-O and uImage the architecture comes from the format header when `status` is `ok`. A truncated or suspect header keeps the header's apparent architecture but reports `low (header inconsistent)` with an explanatory note. Everything else is a heuristic guess with a visible score.
@@ -102,13 +102,14 @@ fwstrings [options] file
 | `--strings-limit N` | `40` | Strings shown in the console report |
 | `--block-size N` | `4096` | Entropy block size in bytes, min `16`; auto-raised when needed to cap the report at 65,536 blocks |
 | `--map-width N` | `72` | Entropy map characters per row |
+| `--map-rows N` | `40` | Max console entropy map rows, `1..200`; extra blocks are grouped by maximum entropy so the map still covers the whole image |
 | `--json PATH` | — | Write JSON report; `-` for stdout |
 | `--txt PATH` | — | Write plain-text string list; `-` for stdout |
 | `--no-color` | off | Disable ANSI colors |
 | `--quiet` | off | Suppress the console report |
 | `--version` | — | Print version |
 
-`--json` and `--txt` cannot point at the same file (including via hardlink or symlink), neither output may point at the input file, and they cannot both use `-`. On any collision the command exits with code 2 before writing anything.
+`--json` and `--txt` cannot point at the same file (including via hardlink or symlink), neither output may point at the input file, and they cannot both use `-`. On any collision the command exits with code 2 before writing anything. File outputs are staged next to their targets and moved into place only after both were written successfully, so a failed second write leaves existing files untouched and no temporary files behind.
 
 Useful combinations:
 
@@ -171,7 +172,11 @@ Real output for `python fwstrings.py sample_fw.bin --block-size 16384 --max-stri
         "score": 2,
         "confidence": "low",
         "evidence": [
-          "Thumb push prologue patterns (4 hits)"
+          "Thumb push prologue patterns (4 hits)",
+          "Thumb push prologue patterns (26 hits)",
+          "Thumb push prologue patterns (119 hits)",
+          "Thumb push prologue patterns (128 hits)",
+          "Thumb push prologue patterns (51 hits)"
         ]
       }
     ],
@@ -214,22 +219,24 @@ Real output for `python fwstrings.py sample_fw.bin --block-size 16384 --max-stri
     "requested_block_size": 16384,
     "block_size_adjusted": false,
     "complete_blocks": 1,
-    "partial_blocks": 0
+    "partial_blocks": 0,
+    "partial_included": false
   },
   "embedded": [
     {
       "offset": 3072,
       "type": "gzip"
     }
-  ]
+  ],
+  "embedded_truncated": false
 }
 ```
 
-Further JSON notes: `format.status` is `ok`, `truncated` or `suspect`; `arch.note` explains skipped or inconsistent headers; `strings_truncated` maps each encoding to a boolean and `truncated` is true when any encoding hit `--max-strings`; `entropy.blocks[].partial` marks an incomplete trailing block; `entropy.requested_block_size` and `entropy.block_size_adjusted` record auto-enlargement.
+Further JSON notes: `format.status` is `ok`, `truncated` or `suspect`; `arch.note` explains skipped or inconsistent headers; `strings_truncated` maps each encoding to a boolean and `truncated` is true when any encoding hit `--max-strings`; `entropy.blocks[].partial` marks an incomplete trailing block; `entropy.partial_included` is true when no complete block existed and statistics were computed from the partial block; `entropy.requested_block_size` and `entropy.block_size_adjusted` record auto-enlargement; `embedded_truncated` is true when any signature type hit the per-type carve limit.
 
 ### How the architecture guess works
 
-For raw images `fwstrings` scores known header/prologue patterns in the first 4 KiB after skipping leading `0x00`/`0xFF` padding instead of disassembling:
+For raw images `fwstrings` samples up to 16 evenly spaced 4 KiB windows across the non-padding span instead of disassembling. At least one full window is kept, so short prologues followed by zero padding are not hidden. When more than one window is sampled, a non-structural candidate must appear in at least two windows; structural vector-table detections (Cortex-M table, ARM branch/`ldr pc` vectors) are exempt because a vector table occurs once at the start of an image.
 
 - **ARM / Cortex-M** — structural vector table: SP in RAM (`0x10000000..0x3ffffff8`, multiple of 8), odd Thumb reset vector and at least 4/14 handlers that are zero or odd addresses near reset; dense AL-condition `B`/`BL` branches; `ldr pc,[pc,#imm]`; Thumb push/pop prologue byte patterns
 - **AArch64** — common prologue/return/NOP opcodes in little-endian words
@@ -238,7 +245,7 @@ For raw images `fwstrings` scores known header/prologue patterns in the first 4 
 - **PowerPC** — `stwu r1`, `mflr r0`, `blr` in big-endian words
 - **RISC-V** — `addi sp,sp,imm`, stack stores, `ret`, `nop`
 
-Each matching rule type adds points, the result is reported as `high` / `medium` / `low` with the evidence. Single-rule candidates and weak-only candidates (such as `int3` padding) are capped at score 2 and cannot become `best`; `medium`/`high` need at least two distinct rule types. The best guess needs a minimum score of 4. A raw encrypted blob will score nothing and report `unknown` — that is intentional. The tool is a triage aid, not a replacement for a disassembler.
+Each matching rule type adds points, the result is reported as `high` / `medium` / `low` with the evidence. Single non-structural rule candidates and weak-only candidates (such as `int3` padding) are capped at score 2 and cannot become `best`; structural vector-table rules (Cortex-M vector table, ARM AL-condition branches / `ldr pc`) are exempt. `medium`/`high` need at least two distinct rule types. The best guess needs a minimum score of 4. A raw encrypted blob will score nothing and report `unknown` — that is intentional. The tool is a triage aid, not a replacement for a disassembler.
 
 ### Tests
 
@@ -246,7 +253,7 @@ Each matching rule type adds points, the result is reported as `high` / `medium`
 python -m unittest discover -s tests -v
 ```
 
-89 unit tests cover format detection and header validation (ELF, PE, Mach-O thin/fat, uImage CRC, DTB, tar), architecture heuristics and random-data false-positive regressions, string extraction (UTF-16 alignment/realignment, limits, dedup), entropy normalization/partial blocks/block cap, signature carving validators, JSON round-trip and CLI argument handling (including output/input collisions and hardlinks).
+103 unit tests cover format detection and header validation (ELF, PE, Mach-O thin/fat, uImage CRC, DTB, tar), architecture heuristics and random-data false-positive regressions, string extraction (UTF-16 alignment/realignment, long-run stitching and bounded regex memory, limits, dedup), entropy normalization/small-file partial statistics/block cap/map downsampling, signature carving validators (including real gzip/xz/sqlite/zip/tar containers and forged text magics), JSON round-trip and CLI argument handling (including output/input collisions, hardlinks, map rows and staged output writes).
 
 Static checks used by CI:
 
@@ -259,12 +266,12 @@ ruff check --select C901 --config 'lint.mccabe.max-complexity=10' fwstrings.py
 ### Limitations
 
 - UTF-16 extraction is limited to the printable ASCII range (no Cyrillic/CJK decoding)
-- UTF-16 matches are accepted only at even file offsets by default; odd-offset matches are treated as alignment noise unless the match realigns after a preceding ASCII string or `--utf16-any-offset` is passed. Realignment only applies to odd-offset regex matches, so an even-aligned UTF-16 string directly after printable ASCII is kept as UTF-16 instead of being trimmed
-- Entropy thresholds are normalized per block size, so raw values near the cutoffs can shift slightly between block sizes; the entropy map uses the first 40 rows on the console (full blocks are always in JSON), and the block size is auto-raised for files above 65,536 blocks, which can average out small compressed regions
-- An incomplete trailing entropy block is kept in JSON with `"partial": true` but excluded from `mean`, `max` and `high_pct`
-- Architecture heuristics inspect only the first 4 KiB after leading padding (AArch64 rules are little-endian only); code beyond the window is missed, and crafted data can still fool the score
+- UTF-16 matches are accepted only at even file offsets by default; odd-offset matches are treated as alignment noise unless the match realigns after a preceding ASCII string or `--utf16-any-offset` is passed. Realignment only applies to odd-offset regex matches, so an even-aligned UTF-16 string directly after printable ASCII is kept as UTF-16 instead of being trimmed. Because the heuristic infers alignment from surrounding bytes, an ASCII prefix ending in NUL can still merge with the first UTF-16 character on one parity and realign on the other (for example `b"hello\x00"` + UTF-16LE `world` reports `oworld` at offset 4, while the same construction shifted by one byte realigns to `world`); use `--utf16-any-offset` or check offsets when this matters
+- Entropy thresholds are normalized per block size, so raw values near the cutoffs can shift slightly between block sizes. Above `--map-rows` (default 40) the console map groups blocks by maximum entropy to cover the full image; full per-block data is always in JSON. The block size is auto-raised for files above 65,536 blocks, which can average out small compressed regions
+- An incomplete trailing entropy block is kept in JSON with `"partial": true`. It is excluded from `mean`, `max` and `high_pct` when complete blocks exist; for files smaller than one block it is used for statistics and marked with `"partial_included": true`
+- Architecture heuristics sample up to 16 evenly spaced 4 KiB windows over the non-padding span (AArch64 rules are little-endian only); for multi-window files non-structural candidates need support in at least two windows, so isolated code fragments surrounded by unrelated data can still be missed, and crafted data can still fool the score
 - Header validation rejects truncated/inconsistent headers, but a structurally valid header can still describe malicious or corrupt content
-- Signature carving reports candidates that pass cheap structural validators; a four-byte magic in random data is not proof of a container, and carving skips matches whose validator returns `truncated`/`suspect`
+- Signature carving reports candidates that pass cheap structural validators; a four-byte magic in random data is not proof of a container, and carving skips matches whose validator returns `truncated`/`suspect`. When a type exceeds the per-type carve limit, `embedded_truncated` is set and only the first matches are listed
 
 ### License
 
@@ -278,11 +285,11 @@ MIT — see [LICENSE](LICENSE).
 
 Что умеет:
 
-- **Строки** — ASCII, UTF-16LE (по умолчанию, только чётные смещения) и опционально UTF-16BE, с файловыми смещениями, минимальной длиной `1..65536`, дедупликацией и лимитами. При достижении `--max-strings` выставляется `strings_truncated` в JSON и пометка в заголовке консоли
-- **Карта энтропии** — энтропия Шеннона по блокам в виде ASCII-полосы (`@` высокая, `#` плотная, `+` смешанная, `.` низкая, пробел — разреженная). Пороги нормируются на ожидаемую энтропию равномерных данных для размера блока; размер блока автоматически увеличивается, чтобы блоков было не больше 65 536; неполный хвостовой блок исключается из `mean`/`max`/`high_pct` (в JSON остаётся с `"partial": true`)
+- **Строки** — ASCII, UTF-16LE (по умолчанию, только чётные смещения) и опционально UTF-16BE, с файловыми смещениями, минимальной длиной `1..65536`, дедупликацией и лимитами. Длинные UTF-16-серии извлекаются целиком при ограниченной памяти regex-стека. При достижении `--max-strings` выставляется `strings_truncated` в JSON и пометка в заголовке консоли
+- **Карта энтропии** — энтропия Шеннона по блокам в виде ASCII-полосы (`@` высокая, `#` плотная, `+` смешанная, `.` низкая, пробел — разреженная). Пороги нормируются на ожидаемую энтропию равномерных данных для размера блока; размер блока автоматически увеличивается, чтобы блоков было не больше 65 536. Неполный хвостовой блок исключается из `mean`/`max`/`high_pct`, когда полные блоки есть (в JSON остаётся с `"partial": true`); если полных блоков нет, статистика считается по неполному блоку с флагом `partial_included: true` и пометкой в консоли. Консольная карта всегда покрывает весь образ: если строк больше `--map-rows` (по умолчанию 40), блоки группируются и каждая ячейка показывает максимальную энтропию группы; полные данные по блокам остаются в JSON
 - **Определение формата с проверкой заголовков** — ELF (LE/BE, 32/64), PE (границы optional header), Mach-O (thin и fat/universal со списком архитектур), U-Boot uImage (архитектура, границы payload, CRC заголовка и данных), DTB (границы `totalsize`), SquashFS, CramFS, UBI, Android boot image, gzip/xz/zstd/lz4/bzip2, ZIP/7z/RAR, tar, ISO 9660, PNG/JPEG/PDF/SQLite. У каждого формата есть `status`: `ok`, `truncated` или `suspect`
-- **Поиск встроенных сигнатур** — магические заголовки контейнеров по ненулевым смещениям из той же общей таблицы сигнатур, что и у определения формата, с дешёвыми структурными валидаторами (флаги gzip, block magic bzip2, маркер JPEG, версия ZIP, магия/версия/checksum заголовка tar, CRC uImage, totalsize DTB, ...)
-- **Эвристики CPU для сырых образов** — структура векторной таблицы ARM Cortex-M, ARM-ветки с условием AL / `ldr pc`, опкоды AArch64, стековые прологи MIPS, прологи x86/x86-64, PowerPC, RISC-V; у каждой догадки есть балл и обоснование
+- **Поиск встроенных сигнатур** — магические заголовки контейнеров по ненулевым смещениям из той же общей таблицы сигнатур, что и у определения формата, с дешёвыми структурными валидаторами (флаги/FNAME gzip, CRC заголовка потока xz, заголовки кадров zstd/LZ4, block magic bzip2, маркер JPEG, версия ZIP, маркеры 7z/RAR, IHDR PNG, версия PDF, размер страницы SQLite, major/размер блока SquashFS, сигнатура CramFS, версия UBI, размер страницы Android boot, версия TRX, магия/версия/checksum заголовка tar, CRC uImage, totalsize DTB, primary volume descriptor ISO 9660, ...). При достижении лимита находок на тип в JSON выставляется `embedded_truncated`, а список в консоли помечается как усечённый
+- **Эвристики CPU для сырых образов** — структура векторной таблицы ARM Cortex-M, ARM-ветки с условием AL / `ldr pc`, опкоды AArch64, стековые прологи MIPS, прологи x86/x86-64, PowerPC, RISC-V; у каждой догадки есть балл и обоснование. По содержимому без паддинга берутся до 16 равномерно разнесённых окон по 4 КБ, чтобы не пропустить код вдали от начала
 - **Машиночитаемый вывод** — полный JSON (`--json`) и текстовый список строк (`--txt`)
 
 Для ELF, PE, Mach-O и uImage архитектура берётся из заголовка формата, когда `status` равен `ok`. При усечённом или подозрительном заголовке архитектура из заголовка сохраняется, но уверенность становится `low (header inconsistent)` с поясняющей заметкой. Всё остальное — эвристика с видимым баллом.
@@ -327,7 +334,7 @@ python fwstrings.py firmware.bin --encodings ascii,utf16le,utf16be --min-len 6 -
 python fwstrings.py firmware.bin --encodings utf16le --utf16-any-offset
 ```
 
-Основные опции (`--min-len`, `--encodings`, `--unique`, `--utf16-any-offset`, `--max-strings`, `--strings-limit`, `--block-size`, `--map-width`, `--json`, `--txt`, `--no-color`, `--quiet`, `--version`) и формат JSON описаны в таблице и примере выше. `--json` и `--txt` не могут указывать на один и тот же файл (в том числе через hardlink или symlink), ни один из них не может указывать на входной файл, и оба не могут использовать `-`. При любом совпадении команда завершается с кодом 2 до записи файлов.
+Основные опции (`--min-len`, `--encodings`, `--unique`, `--utf16-any-offset`, `--max-strings`, `--strings-limit`, `--block-size`, `--map-width`, `--map-rows`, `--json`, `--txt`, `--no-color`, `--quiet`, `--version`) и формат JSON описаны в таблице и примере выше. `--json` и `--txt` не могут указывать на один и тот же файл (в том числе через hardlink или symlink), ни один из них не может указывать на входной файл, и оба не могут использовать `-`. При любом совпадении команда завершается с кодом 2 до записи файлов. Файлы вывода сначала пишутся во временные файлы рядом с целевыми и переносятся на место только после успешной записи обоих, поэтому ошибка записи второго файла не оставляет первый изменённым и не оставляет временных файлов.
 
 ### Тесты
 
@@ -335,17 +342,17 @@ python fwstrings.py firmware.bin --encodings utf16le --utf16-any-offset
 python -m unittest discover -s tests -v
 ```
 
-89 юнит-тестов покрывают определение форматов и проверку заголовков, эвристики архитектур и регрессии ложных срабатываний на случайных данных, извлечение строк (выравнивание/реалиньмент UTF-16, лимиты, дедупликация), нормировку энтропии/неполные блоки/лимит блоков, валидаторы карвинга, JSON и обработку аргументов CLI (включая совпадение выходных путей с входным файлом и hardlink).
+103 юнит-теста покрывают определение форматов и проверку заголовков, эвристики архитектур и регрессии ложных срабатываний на случайных данных, извлечение строк (выравнивание/реалиньмент UTF-16, склейка длинных серий и ограниченная память regex, лимиты, дедупликация), нормировку энтропии/статистику маленьких файлов по неполному блоку/лимит блоков/прореживание карты, валидаторы карвинга (включая настоящие gzip/xz/sqlite/zip/tar и текстовые подделки магий), JSON и обработку аргументов CLI (включая совпадение выходных путей с входным файлом, hardlink, `--map-rows` и предварительную запись выходов).
 
 ### Ограничения
 
 - UTF-16 ищется только в диапазоне печатного ASCII (кириллица/CJK не декодируются)
-- UTF-16 по умолчанию принимается только на чётных файловых смещениях; совпадения на нечётных смещениях считаются шумом выравнивания, если только они не выровнены после предшествующей ASCII-строки или не передан `--utf16-any-offset`. Реалиньмент применяется только к совпадениям на нечётных смещениях, поэтому чётно выровненная строка UTF-16 сразу после печатного ASCII остаётся UTF-16 и не обрезается
-- Пороги энтропии нормируются по размеру блока, поэтому сырые значения около границ могут немного смещаться между размерами блоков; на консоль выводится максимум 40 строк карты (полные блоки всегда в JSON), а для файлов больше 65 536 блоков размер блока автоматически увеличивается, что может усреднить мелкие сжатые участки
-- Неполный хвостовой блок энтропии остаётся в JSON с `"partial": true`, но исключается из `mean`, `max` и `high_pct`
-- Эвристики архитектуры смотрят только первые 4 КБ после ведущего паддинга (правила AArch64 — только little-endian); код дальше окна не виден, а специально сформированные данные всё ещё могут обмануть баллы
+- UTF-16 по умолчанию принимается только на чётных файловых смещениях; совпадения на нечётных смещениях считаются шумом выравнивания, если только они не выровнены после предшествующей ASCII-строки или не передан `--utf16-any-offset`. Реалиньмент применяется только к совпадениям на нечётных смещениях, поэтому чётно выровненная строка UTF-16 сразу после печатного ASCII остаётся UTF-16 и не обрезается. Поскольку эвристика выводит выравнивание из соседних байтов, ASCII-префикс с завершающим NUL всё ещё может слиться с первым символом UTF-16 на одной чётности и перевыровняться на другой (например, `b"hello\x00"` + UTF-16LE `world` даёт `oworld` со смещением 4, а та же конструкция со сдвигом на байт перевыравнивается в `world`); если это важно, используйте `--utf16-any-offset` или проверяйте смещения
+- Пороги энтропии нормируются по размеру блока, поэтому сырые значения около границ могут немного смещаться между размерами блоков. Свыше `--map-rows` (по умолчанию 40) консольная карта группирует блоки по максимальной энтропии, чтобы покрыть весь образ; полные данные по блокам всегда в JSON. Для файлов больше 65 536 блоков размер блока автоматически увеличивается, что может усреднить мелкие сжатые участки
+- Неполный хвостовой блок энтропии остаётся в JSON с `"partial": true`. Он исключается из `mean`, `max` и `high_pct`, когда есть полные блоки; для файлов меньше одного блока он используется в статистике и помечается `"partial_included": true`
+- Эвристики архитектуры берут до 16 равномерно разнесённых окон по 4 КБ в пределах содержимого без паддинга (правила AArch64 — только little-endian); при нескольких окнах неструктурный кандидат должен встретиться хотя бы в двух окнах, поэтому одиночный фрагмент кода среди нерелевантных данных всё ещё можно пропустить, а специально сформированные данные всё ещё могут обмануть баллы
 - Проверка заголовков отсекает усечённые/несогласованные заголовки, но структурно корректный заголовок всё ещё может описывать повреждённое содержимое
-- Карвинг сигнатур показывает кандидатов, прошедших дешёвые структурные валидаторы; четырёхбайтовая магия в случайных данных не доказывает контейнер, а совпадения со статусом `truncated`/`suspect` пропускаются
+- Карвинг сигнатур показывает кандидатов, прошедших дешёвые структурные валидаторы; четырёхбайтовая магия в случайных данных не доказывает контейнер, а совпадения со статусом `truncated`/`suspect` пропускаются. При превышении лимита находок на тип выставляется `embedded_truncated` и выводятся только первые совпадения
 
 ### Лицензия
 

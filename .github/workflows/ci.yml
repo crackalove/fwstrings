@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -12,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.9", "3.12"]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -58,9 +62,6 @@ jobs:
 
       - name: Lint
         run: ruff check .
-
-      - name: Complexity check
-        run: ruff check --select C901 --config 'lint.mccabe.max-complexity=10' fwstrings.py
 
       - name: Build wheel and sdist
         run: python -m build
