@@ -44,6 +44,7 @@ DEFAULT_MAP_WIDTH = 72
 DEFAULT_CARVE_LIMIT = 8
 MAX_MAP_ROWS = 40
 MAX_FAT_ARCH = 30
+TAR_MAGIC_OFFSET = 257
 
 ENCODINGS = ("ascii", "utf16le", "utf16be")
 DEFAULT_ENCODINGS = ("ascii", "utf16le")
@@ -349,9 +350,12 @@ def _detect_pe(data: bytes) -> Optional[FormatInfo]:
     if optional_size < 2:
         suspect = True
         issues.append("missing optional header (SizeOfOptionalHeader=%d)" % optional_size)
-    elif opt_offset + 2 > len(data):
+    elif opt_offset + optional_size > len(data):
         truncated = True
-        issues.append("optional header truncated")
+        issues.append(
+            "optional header truncated (declared %d bytes, %d available)"
+            % (optional_size, max(0, len(data) - opt_offset))
+        )
     else:
         opt_magic = struct.unpack_from("<H", data, opt_offset)[0]
         bits = PE_OPT_MAGIC_BITS.get(opt_magic)
@@ -517,6 +521,33 @@ def _validate_zip(data: bytes, pos: int) -> Optional[SignatureMatch]:
     return SignatureMatch("ok")
 
 
+def _validate_tar(data: bytes, pos: int) -> Optional[SignatureMatch]:
+    if pos < TAR_MAGIC_OFFSET or data[pos:pos + 5] != b"ustar":
+        return None
+    header_start = pos - TAR_MAGIC_OFFSET
+    available = len(data) - header_start
+    if available < 512:
+        return SignatureMatch(
+            "truncated", "tar header truncated (%d < 512 bytes)" % available
+        )
+    header = data[header_start:header_start + 512]
+    if header[TAR_MAGIC_OFFSET:TAR_MAGIC_OFFSET + 8] not in (
+        b"ustar\x0000",
+        b"ustar  \x00",
+    ):
+        return None
+    checksum_field = header[148:156].strip(b"\x00 ")
+    if not checksum_field or any(
+        byte < 0x30 or byte > 0x37 for byte in checksum_field
+    ):
+        return None
+    check_header = bytearray(header)
+    check_header[148:156] = b"        "
+    if sum(check_header) != int(checksum_field, 8):
+        return None
+    return SignatureMatch("ok", "header checksum ok")
+
+
 def _validate_uimage(data: bytes, pos: int) -> Optional[SignatureMatch]:
     if data[pos:pos + 4] != b"\x27\x05\x19\x56":
         return None
@@ -610,7 +641,14 @@ SIGNATURES: Tuple[Signature, ...] = (
     Signature(b"\x27\x05\x19\x56", "uimage", "U-Boot uImage", "uImage", validate=_validate_uimage),
     Signature(b"\xd0\x0d\xfe\xed", "dtb", "Flattened device tree (DTB)", "DTB", validate=_validate_dtb),
     Signature(b"HDR0", "trx", "TRX firmware", "TRX firmware"),
-    Signature(b"ustar", "tar", "POSIX tar archive", "tar", magic_offset=257),
+    Signature(
+        b"ustar",
+        "tar",
+        "POSIX tar archive",
+        "tar",
+        magic_offset=TAR_MAGIC_OFFSET,
+        validate=_validate_tar,
+    ),
     Signature(b"CD001", "iso9660", "ISO 9660 image", "ISO 9660", magic_offset=0x8001),
 )
 
@@ -1024,12 +1062,20 @@ def _string_pattern(name: str, min_len: int) -> Tuple[bytes, str]:
 def _utf16le_trim(
     data: bytes, start: int, text: str, min_len: int
 ) -> Optional[Tuple[int, str, bool]]:
-    """Realign a UTF-16LE match that swallowed the last byte of ASCII text.
+    """Realign a misaligned UTF-16LE match that swallowed the last ASCII byte.
+
+    Aligned matches are trusted as UTF-16: printable ASCII immediately before
+    an even-aligned match is common (for example b"ABCD" + UTF-16LE "hello")
+    and must not be trimmed.
 
     Returns (start, text, trimmed), or None when the realigned text would be
     shorter than min_len (the hit must be dropped).
     """
-    if start <= 0 or not (0x20 <= data[start - 1] <= 0x7E):
+    if (
+        start <= 0
+        or not (start & 1)
+        or not (0x20 <= data[start - 1] <= 0x7E)
+    ):
         return start, text, False
     run_start = start - 1
     while run_start > 0 and 0x20 <= data[run_start - 1] <= 0x7E:
@@ -1689,9 +1735,34 @@ def _fail(message: str) -> int:
 
 
 def _same_output_path(first: str, second: str) -> bool:
-    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(
+    if os.path.normcase(os.path.realpath(first)) == os.path.normcase(
         os.path.realpath(second)
-    )
+    ):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _validate_output_paths(args: argparse.Namespace) -> Optional[str]:
+    json_path: Optional[str] = args.json
+    txt_path: Optional[str] = args.txt
+    input_path = str(args.file)
+    if json_path == "-" and txt_path == "-":
+        return "--json - and --txt - cannot share stdout"
+    if (
+        json_path
+        and txt_path
+        and json_path != "-"
+        and txt_path != "-"
+        and _same_output_path(json_path, txt_path)
+    ):
+        return "--json and --txt must not point to the same file"
+    for option, path in (("--json", json_path), ("--txt", txt_path)):
+        if path and path != "-" and _same_output_path(path, input_path):
+            return "%s output must not overwrite the input file" % option
+    return None
 
 
 def _write_text_file(path: str, content: str) -> Optional[str]:
@@ -1730,18 +1801,11 @@ def _write_outputs(args: argparse.Namespace, report: Report) -> Optional[str]:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _configure_stdio()
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    error = _validate_output_paths(args)
+    if error is not None:
+        return _fail(error)
     json_path: Optional[str] = args.json
     txt_path: Optional[str] = args.txt
-    if json_path == "-" and txt_path == "-":
-        return _fail("--json - and --txt - cannot share stdout")
-    if (
-        json_path
-        and txt_path
-        and json_path != "-"
-        and txt_path != "-"
-        and _same_output_path(json_path, txt_path)
-    ):
-        return _fail("--json and --txt must not point to the same file")
     try:
         encodings = parse_encodings(str(args.encodings))
     except ValueError as exc:

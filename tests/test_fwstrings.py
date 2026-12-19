@@ -265,6 +265,31 @@ class HeaderValidationTests(unittest.TestCase):
         self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
         self.assertIn("truncated", arch["note"])
 
+    def test_pe_declared_optional_header_size_must_fit(self):
+        full = make_pe(0x8664)
+        self.assertGreater(len(full), 0x98 + 0xF0)
+        data = full[:0x9A]  # COFF header plus only the 2 magic bytes
+        self.assertEqual(len(data), 0x9A)
+        fmt = fwstrings.detect_format(data)
+        self.assertEqual(fmt.kind, "pe")
+        self.assertEqual(fmt.status, "truncated")
+        self.assertEqual(fmt.arch, "x86-64")
+        self.assertIsNone(fmt.bits)
+        self.assertIn("optional header truncated", fmt.detail)
+        arch = fwstrings.detect_arch(data, fmt)
+        self.assertEqual(arch["best"]["confidence"], "low (header inconsistent)")
+        self.assertIn("truncated", arch["note"])
+
+        one_byte_short = full[:0x98 + 0xF0 - 1]
+        fmt = fwstrings.detect_format(one_byte_short)
+        self.assertEqual(fmt.status, "truncated")
+        self.assertIsNone(fmt.bits)
+
+        exact_fit = full[:0x98 + 0xF0]
+        fmt = fwstrings.detect_format(exact_fit)
+        self.assertEqual(fmt.status, "ok")
+        self.assertEqual(fmt.bits, 64)
+
     def test_uimage_arch_and_crc(self):
         for arch_id, name in ((2, "ARM"), (5, "MIPS"), (22, "ARM64"), (24, "x86-64")):
             with self.subTest(arch=name):
@@ -593,6 +618,18 @@ class StringTests(unittest.TestCase):
             [(5, "hello")],
         )
 
+    def test_utf16le_aligned_after_printable_ascii_not_trimmed(self):
+        data = b"ABCD" + "hello".encode("utf-16le")
+        for any_offset in (False, True):
+            with self.subTest(any_offset=any_offset):
+                hits = fwstrings.extract_strings(
+                    data, 4, ["utf16le"], 100, any_offset=any_offset
+                )["utf16le"]
+                self.assertEqual(
+                    [(hit["offset"], hit["text"]) for hit in hits],
+                    [(4, "hello")],
+                )
+
     def test_utf16le_realign_min_len_boundary(self):
         data = b"ABCD\x00" + "hi".encode("utf-16le")
         self.assertEqual(
@@ -841,6 +878,47 @@ class CarveTests(unittest.TestCase):
         )
         self.assertEqual(fwstrings.detect_format(data).kind, "raw")
 
+    def test_tar_validator_checks_magic_version_and_checksum(self):
+        fake_zero = b"\x00" * 257 + b"ustar" + b"\x00" * 260
+        self.assertEqual(len(fake_zero), 522)
+        fmt = fwstrings.detect_format(fake_zero)
+        self.assertEqual(fmt.kind, "raw")
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 16 + fake_zero), []
+        )
+
+        header = bytearray(512)
+        header[0:5] = b"a.txt"
+        header[148:156] = b"000000\x00 "
+        header[156] = ord("0")
+        header[257:265] = b"ustar\x0000"
+        bad_checksum = bytes(header)
+        self.assertEqual(fwstrings.detect_format(bad_checksum).kind, "raw")
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 16 + bad_checksum), []
+        )
+
+        check = bytearray(header)
+        check[148:156] = b"        "
+        header[148:156] = ("%06o\x00 " % sum(check)).encode("ascii")
+        good_header = bytes(header)
+        fmt = fwstrings.detect_format(good_header)
+        self.assertEqual(fmt.kind, "tar")
+        self.assertEqual(fmt.status, "ok")
+        self.assertIn("header checksum ok", fmt.detail)
+        self.assertIn(
+            {"offset": 16, "type": "tar"},
+            fwstrings.carve_signatures(b"\x00" * 16 + good_header),
+        )
+
+        short_header = b"\x00" * 257 + b"ustar\x0000" + b"\x00" * 20
+        fmt = fwstrings.detect_format(short_header)
+        self.assertEqual(fmt.kind, "tar")
+        self.assertEqual(fmt.status, "truncated")
+        self.assertEqual(
+            fwstrings.carve_signatures(b"\x00" * 16 + short_header), []
+        )
+
     def test_signature_validators_reject_forged_magics(self):
         bad_gzip_flags = b"\x1f\x8b\x08\x20" + b"\x00" * 16
         self.assertEqual(fwstrings.detect_format(bad_gzip_flags).kind, "raw")
@@ -1014,6 +1092,40 @@ class CliTests(unittest.TestCase):
             result = run_cli("--json", str(fresh), "--txt", str(fresh), str(SCRIPT))
             self.assertEqual(result.returncode, 2)
             self.assertFalse(fresh.exists())
+
+    def test_output_must_not_overwrite_input_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for option in ("--json", "--txt"):
+                with self.subTest(option=option):
+                    sample = folder / ("sample%s.bin" % option[2:])
+                    original = b"hello firmware\x00" * 8
+                    sample.write_bytes(original)
+                    alias = str(folder / "." / sample.name)
+                    result = run_cli(sample, option, alias, "--quiet")
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(
+                        "must not overwrite the input file", result.stderr
+                    )
+                    self.assertEqual(sample.read_bytes(), original)
+
+    def test_json_and_txt_hardlink_collision_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            target = folder / "report.json"
+            alias = folder / "report.txt"
+            target.write_text("keep me", encoding="utf-8")
+            try:
+                os.link(target, alias)
+            except OSError as exc:
+                self.skipTest("hardlinks unavailable: %s" % exc)
+            result = run_cli(
+                "--json", str(target), "--txt", str(alias), str(SCRIPT)
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("same file", result.stderr)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep me")
+            self.assertEqual(alias.read_text(encoding="utf-8"), "keep me")
 
     def test_json_and_txt_both_stdout_rejected(self):
         result = run_cli("--json", "-", "--txt", "-", str(SCRIPT))
