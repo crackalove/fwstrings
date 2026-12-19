@@ -45,7 +45,7 @@ from typing import (
     cast,
 )
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 DEFAULT_MIN_LEN = 4
 MAX_MIN_LEN = 65536

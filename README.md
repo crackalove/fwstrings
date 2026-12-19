@@ -53,7 +53,7 @@ The sample image is generated deterministically by `python examples/make_sample.
 ```text
 $ python fwstrings.py sample_fw.bin --block-size 1024 --unique --strings-limit 8
 
-fwstrings 1.1.0
+fwstrings 1.2.0
 ==========================================================
 
 File      : sample_fw.bin
@@ -134,7 +134,7 @@ Real output for `python fwstrings.py sample_fw.bin --block-size 16384 --max-stri
 ```json
 {
   "tool": "fwstrings",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "file": "/abs/path/sample_fw.bin",
   "size": 16384,
   "sha256": "18d1607c973baf8115de7ad0c59f0a9bf1c247dc24423d43e6dc6826c6b23844",

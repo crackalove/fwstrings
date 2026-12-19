@@ -1552,7 +1552,7 @@ class ReportTests(unittest.TestCase):
         encoded = json.dumps(report)
         decoded = json.loads(encoded)
         self.assertEqual(decoded["tool"], "fwstrings")
-        self.assertEqual(decoded["version"], "1.1.0")
+        self.assertEqual(decoded["version"], "1.2.0")
         self.assertEqual(decoded["format"]["kind"], "raw")
         self.assertEqual(decoded["format"]["status"], "ok")
         self.assertEqual(decoded["arch"]["best"]["name"], "ARM Cortex-M")
@@ -1606,7 +1606,7 @@ class CliTests(unittest.TestCase):
     def test_version_flag(self):
         result = run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "fwstrings 1.1.0")
+        self.assertEqual(result.stdout.strip(), "fwstrings 1.2.0")
 
     def test_huge_min_len_exits_2_without_traceback(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1743,7 +1743,7 @@ class CliTests(unittest.TestCase):
             txt = txt_path.read_text(encoding="utf-8")
             self.assertIn("0x00000000  ascii   hello firmware", txt)
             report = json.loads(json_path.read_text(encoding="utf-8"))
-            self.assertEqual(report["version"], "1.1.0")
+            self.assertEqual(report["version"], "1.2.0")
             self.assertEqual(report["file"], os.path.abspath(str(sample)))
             self.assertEqual(Path(report["file"]).resolve(), sample.resolve())
             self.assertEqual(report["format"]["status"], "ok")
